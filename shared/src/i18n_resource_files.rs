@@ -861,10 +861,10 @@ pub fn cleanup_for_operation(
     let first = &profiles[0];
     let r = operation_ownership::receipt(&first.2, &first.1, first.0, product_key)?;
     let authority = read_owned_authority_for(&first.2, &r.generation, product_key, first.0)?;
-    none_driver::restore_native(&first.2, &authority)?;
+    none_driver::restore_native_for_operation(&first.2, &authority, expected)?;
     let mut result = None;
     for (variant, overlays, journal) in &profiles {
-        let value = cleanup_for_operation_profile(product_key, *variant, overlays, journal, lease)?;
+        let value = cleanup_for_operation_profile(product_key, *variant, overlays, journal, lease, expected)?;
         if result.is_none() {
             result = value;
         }
@@ -877,6 +877,7 @@ fn cleanup_for_operation_profile(
     overlays: &Directory,
     journal: &Directory,
     lease: &voboost_contract::operation::OperationLease,
+    expected: voboost_contract::operation::Operation,
 ) -> io::Result<Option<Receipt>> {
     use voboost_contract::operation;
     lease.verify_owner().map_err(io::Error::other)?;
@@ -949,7 +950,12 @@ fn cleanup_for_operation_profile(
     receipt.phase = "operation-removing".into();
     publish(journal, &receipt)?;
     if files.0.is_some() || files.1.is_some() {
-        voboost_shared::protected_system_transaction::with_owned_resource_variant_write(
+        use voboost_shared::protected_system_transaction;
+        let write = match expected {
+            operation::Operation::Uninstall => protected_system_transaction::remove_owned_resource_variant,
+            _ => protected_system_transaction::with_owned_resource_variant_write,
+        };
+        write(
             resource.manifest_sha256(),
             &format!("/vendor/overlay/{}", variant.file()),
             || {
@@ -1033,7 +1039,7 @@ pub fn verify_operation_absence(
         .map_err(io::Error::other)?;
     let authority = read_owned_authority_for(&first.2, &r.generation, product_key, first.0)?;
     verify_resource_absence(&profiles)?;
-    none_driver::restore_native(&first.2, &authority)?;
+    none_driver::restore_native_for_operation(&first.2, &authority, expected)?;
     let observed_boot = voboost_contract::operation::current_boot_id().map_err(io::Error::other)?;
     let verified = collect_absence_before_commit(
         profiles.len(),

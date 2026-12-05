@@ -621,6 +621,7 @@ fn with_writable_mounts<T>(
     targets: &[&Path],
     wal: &Path,
     transaction_id: &str,
+    reboot_after_mutation: bool,
     mutation: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let boundaries = mounted_targets(targets)?;
@@ -695,6 +696,18 @@ fn with_writable_mounts<T>(
         writable.push((boundary, *original));
     }
     let result = mutation();
+    if reboot_after_mutation && result.is_ok() {
+        // Uninstall has a durable reboot continuation. An open overlay inode
+        // can prevent a live RO remount until that reboot releases it.
+        fs::remove_file(wal).map_err(|error| error.to_string())?;
+        sync_parent(wal)?;
+        watchdog
+            .write_all(b"D")
+            .map_err(|error| format!("disarm protected-system watchdog: {error}"))?;
+        drop(watchdog);
+        wait_watchdog(pid, true)?;
+        return result;
+    }
     let mut restore_error = None;
     for (boundary, original) in writable.into_iter().rev() {
         if mounted_targets(targets)?
@@ -758,6 +771,7 @@ pub fn with_owned_resource_write<T>(
         &[Path::new("/vendor/overlay/voboost-setting-ru.apk")],
         Path::new("/data/voboost/i18n-resource-transaction/remount.json"),
         transaction_id,
+        false,
         mutation,
     )
 }
@@ -768,7 +782,24 @@ pub fn with_owned_resource_variant_write<T>(
     owned_file: &str,
     mutation: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    // One explicit scope supplies both recovery and publication identities.
+    owned_resource_variant_write(transaction_id, owned_file, false, mutation)
+}
+
+/// Uninstall verifies package absence after a fresh Android boot.
+pub fn remove_owned_resource_variant<T>(
+    transaction_id: &str,
+    owned_file: &str,
+    mutation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    owned_resource_variant_write(transaction_id, owned_file, true, mutation)
+}
+
+fn owned_resource_variant_write<T>(
+    transaction_id: &str,
+    owned_file: &str,
+    reboot_after_mutation: bool,
+    mutation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     owned_resource_variant_scope(
         transaction_id,
         owned_file,
@@ -784,6 +815,7 @@ pub fn with_owned_resource_variant_write<T>(
                 &[target],
                 Path::new("/data/voboost/i18n-resource-transaction/remount.json"),
                 transaction_id,
+                reboot_after_mutation,
                 mutation,
             )
         },
@@ -1041,6 +1073,7 @@ pub fn publish(publication: &Publication<'_>) -> Result<(), String> {
         &[publication.target],
         publication.remount_wal,
         publication.transaction_id,
+        false,
         || {
             if observe_pair(publication, &temporary)? != initial {
                 return Err("protected member identity changed before publication".to_string());

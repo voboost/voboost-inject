@@ -283,7 +283,11 @@ impl Actor {
         Ok(u32::from_be_bytes(bytes))
     }
     pub fn read(&self, maximum: usize, deadline: Instant) -> io::Result<Vec<u8>> {
-        let size = self.number(deadline)? as usize;
+        let size = self.number(deadline)?;
+        self.read_sized(size, maximum, deadline)
+    }
+    pub fn read_sized(&self, size: u32, maximum: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+        let size = size as usize;
         if size == 0 || size > maximum {
             return Err(failure("TLS child frame bound"));
         }

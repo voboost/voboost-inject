@@ -1,5 +1,7 @@
 //! Fixed signed PW courier child. No key or transport option is passed in argv/env.
 pub mod actor;
+#[cfg(any(target_os = "android", test))]
+mod icu;
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -88,13 +90,21 @@ impl VerifiedCode {
         let pinned = unsafe { File::from_raw_fd(descriptor) };
         let parent = unsafe { libc::getpid() };
         let mut command = Command::new("/system/bin/app_process");
+        // Use the system boot image and keep ART's working directories private.
         command
+            .env("ANDROID_DATA", "/data/voboost/run")
             .args([
-                "-Xint",
+                "-Xusejit:false",
+                "-Xnorelocate",
+                "-Xnoimage-dex2oat",
                 "-Djava.class.path=/proc/self/fd/3",
-                "/system/bin",
-                "ru.voboost.agents.AgentPwTransportMain",
-            ])
+            ]);
+        #[cfg(target_os = "android")]
+        if let Some(directory) = icu::prepare()? {
+            command.arg(format!("-Dandroid.icu.impl.ICUBinary.dataPath={directory}"));
+        }
+        command
+            .args(["/system/bin", "ru.voboost.agents.AgentPwTransportMain"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

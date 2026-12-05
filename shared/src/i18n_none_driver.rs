@@ -331,36 +331,69 @@ pub(super) fn restore_native(
     journal: &Directory,
     resource: &OwnedResourceArtifact,
 ) -> io::Result<()> {
+    confirm_or_restore_native(journal, resource, false)
+}
+
+pub(super) fn restore_native_for_operation(
+    journal: &Directory,
+    resource: &OwnedResourceArtifact,
+    operation: voboost_contract::operation::Operation,
+) -> io::Result<()> {
+    confirm_or_restore_native(
+        journal,
+        resource,
+        operation == voboost_contract::operation::Operation::Restore,
+    )
+}
+
+fn confirm_or_restore_native(
+    journal: &Directory,
+    resource: &OwnedResourceArtifact,
+    allow_native_confirmation: bool,
+) -> io::Result<()> {
     let slot = super::authority_slot(journal, resource.manifest_sha256())?;
     let (retained, code_fd) = slot.read_trusted_retained(NONE_HELPER_NAME, MAX_HELPER, 0o600)?;
     if super::none_finalizer::retained_helper(journal, resource)? != retained {
         return Err(fail("retained helper bytes differ on reopen"));
     }
     let identity = helper_identity(&code_fd)?;
-    let classpath = super::none_finalizer::assemble_classpath_for(
-        super::variant_for(resource)?,
-        resource.manifest_sha256(),
-    )?;
-    let result = fixed_process::output_private_java_for_owner_without_capabilities(
-        &classpath,
-        &resource.descriptor().owner,
-        HELPER_TIMEOUT,
-        HELPER_OUTPUT_MAX,
-    )
-    .map_err(io::Error::other)?;
-    let english = resource.descriptor().owner == "i18n-en";
-    let observation = if english {
-        super::none_observation::parse_english_process(result.status.success(), &result.stdout)
+    let native_proof_failure = if allow_native_confirmation {
+        observed_locale::confirms_persisted_stock_locale().err()
     } else {
-        parse_process(result.status.success(), &result.stdout)
+        None
+    };
+    if !allow_native_confirmation || native_proof_failure.is_some() {
+        let report_helper_error = |error| match native_proof_failure {
+            Some(reason) => io::Error::other(format!(
+                "{error}; app_process locale cleanup after native proof rejection: {reason}"
+            )),
+            None => io::Error::other(error),
+        };
+        let classpath = super::none_finalizer::assemble_classpath_for(
+            super::variant_for(resource)?,
+            resource.manifest_sha256(),
+        )?;
+        let result = fixed_process::output_private_java_for_owner_without_capabilities(
+            &classpath,
+            &resource.descriptor().owner,
+            HELPER_TIMEOUT,
+            HELPER_OUTPUT_MAX,
+        )
+        .map_err(report_helper_error)?;
+        let english = resource.descriptor().owner == "i18n-en";
+        let observation = if english {
+            super::none_observation::parse_english_process(result.status.success(), &result.stdout)
+        } else {
+            parse_process(result.status.success(), &result.stdout)
+        }
+        .map_err(|error| report_helper_error(format!("{error} ({})", result.status)))?;
+        let framework = observed_locale::observe().map_err(io::Error::other)?;
+        super::none_finalizer::cross_language_for_owner(
+            &resource.descriptor().owner,
+            observation.primary_language(),
+            framework,
+        )?;
     }
-    .map_err(|error| io::Error::other(format!("{error} ({})", result.status)))?;
-    let framework = observed_locale::observe().map_err(io::Error::other)?;
-    super::none_finalizer::cross_language_for_owner(
-        &resource.descriptor().owner,
-        observation.primary_language(),
-        framework,
-    )?;
     let (after, after_fd) = slot.read_trusted_retained(NONE_HELPER_NAME, MAX_HELPER, 0o600)?;
     if helper_identity(&after_fd)? != identity || after != retained {
         return Err(fail("retained none helper changed during launch"));
