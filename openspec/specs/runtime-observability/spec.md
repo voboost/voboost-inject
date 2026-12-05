@@ -527,7 +527,7 @@ Evidence boundary: Host metadata construction; fresh Android log sampling and or
 
 ### Requirement: Resident diagnostics have an independent bounded budget
 
-Trusted resident status readers SHALL admit at most 1048576 bytes and SHALL reject oversized or truncated JSON without truncating identity fields. The beta1 serializer budget SHALL include all 84 finite release catalog targets, maximum allowed details and endpoint receipts. The release budget check SHALL compare the actual generated catalog to its reviewed inventory. Boot observations SHALL retain their separate 16384-byte payload bound.
+Trusted resident status readers SHALL admit at most 1048576 bytes and SHALL reject oversized or truncated JSON without truncating identity fields. The beta1 serializer budget SHALL include all 85 finite release catalog targets, maximum allowed details and endpoint receipts. The release budget check SHALL compare the actual generated catalog to its reviewed inventory. Boot observations SHALL retain their separate 16384-byte payload bound.
 
 #### Scenario: Normal management reads a large current status
 
