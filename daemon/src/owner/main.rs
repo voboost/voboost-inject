@@ -612,7 +612,7 @@ fn serve_admitted_with_producer(
     producer: Option<(i32, u64)>,
     native: Option<&mut native::Runtime>,
 ) -> stdio::Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(1000);
     let greeting = Reply {
         schema_version: SCHEMA,
         session: store.session().into(),
