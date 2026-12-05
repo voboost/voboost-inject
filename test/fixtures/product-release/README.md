@@ -4,10 +4,10 @@ This directory is the native consumer copy of the canonical product contracts fr
 
 The native parser tests consume the same accepted and rejected `voboost.json` and `restore.json` fixtures. `status/` adds the channel-independent app/daemon proposal, active-identity, result and descriptor-handoff wire examples owned by `voboost-inject`, including transaction/manifest alias and descriptor alias rejection.
 
-Canonical source hashes at import:
+Canonical source hashes at import. The product manifest schema was refreshed on 2026-11-28.
 
 ```text
-voboost.schema.json  293a2ccf7cdeb193e3ae31d695eebbd8146f8ec1269abe6feae043e85bbecdaf
+voboost.schema.json  66c81ecce14f38a074125f3ec8abfd67ae98f68e2489be32be66a05146e7bfb2
 restore.schema.json  519d16dafc5462a6ea457535bd8a4966e26fb9b7e72831c49e88cd46281cb0bb
 voboost/valid/minimal.json  a5d3d1a2be693a90c554522301acdec289c78a04efb335d4a1293ab849677f3f
 voboost/valid/version-code-max.json  b2a99d23c483a72a820bf00318e6147efc44075705ffa7a5b7cc8082f13b1eaf

@@ -471,7 +471,7 @@ Evidence boundary: Host metadata construction; fresh Android log sampling and or
 
 ### Requirement: Resident diagnostics have an independent bounded budget
 
-Trusted resident status readers SHALL admit at most 1048576 bytes and SHALL reject oversized or truncated JSON without truncating identity fields. The beta1 serializer budget SHALL include all 53 finite catalog targets, maximum allowed details and endpoint receipts. The release budget check SHALL compare the actual generated catalog to its reviewed inventory. Boot observations SHALL retain their separate 16384-byte payload bound.
+Trusted resident status readers SHALL admit at most 1048576 bytes and SHALL reject oversized or truncated JSON without truncating identity fields. The beta1 serializer budget SHALL include all 84 finite release catalog targets, maximum allowed details and endpoint receipts. The release budget check SHALL compare the actual generated catalog to its reviewed inventory. Boot observations SHALL retain their separate 16384-byte payload bound.
 
 #### Scenario: Normal management reads a large current status
 
@@ -483,7 +483,7 @@ Trusted resident status readers SHALL admit at most 1048576 bytes and SHALL reje
 - **WHEN** the budget test receives the actual generated catalog
 - **THEN** inventory drift is rejected instead of silently extending the reviewed budget
 
-# Gate: cargo test --manifest-path daemon/Cargo.toml management::tests::resident_status_one_mib_boundary_is_inclusive_and_truncation_fails_closed -- --exact
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject management::tests::resident_status_one_mib_boundary_is_inclusive_and_truncation_fails_closed -- --exact
 
 Gate contract: Resident diagnostics have an independent bounded budget.
 Maps: Requirement `Resident diagnostics have an independent bounded budget`; Scenario `Normal management reads a large current status`.
@@ -491,7 +491,7 @@ Preconditions: Production trusted reader receives exact-boundary, oversized and 
 Observable result: The inclusive boundary is accepted and oversized or truncated status fails closed.
 Evidence boundary: Host trusted-file reader; installer/device transport remains independently verified.
 
-# Gate: cargo test --manifest-path daemon/Cargo.toml management::tests::resident_status_full_beta1_fixture_roundtrips_current_endpoint_contract -- --exact
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject management::tests::resident_status_full_beta1_fixture_roundtrips_current_endpoint_contract -- --exact
 
 Gate contract: Resident diagnostics have an independent bounded budget.
 Maps: Requirement `Resident diagnostics have an independent bounded budget`; Scenario `Normal management reads a large current status`.
@@ -499,12 +499,12 @@ Preconditions: Actual serializer-generated maximum beta1 fixture enters the ordi
 Observable result: Strict typed parsing and canonical reserialization retain endpoint and accepted receipt fields.
 Evidence boundary: Host parser, not a device installation or restore claim.
 
-# Gate: cargo test --manifest-path daemon/Cargo.toml status::tests::current_signed_beta1_inventory_fits_resident_budget -- --exact
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject status::tests::current_beta1_inventory_fits_resident_budget -- --exact
 
 Gate contract: Resident diagnostics have an independent bounded budget.
 Maps: Requirement `Resident diagnostics have an independent bounded budget`; Scenario `The release catalog differs from the reviewed beta1 inventory`.
 Preconditions: The release pipeline sets `VOBOOST_ENDPOINT197_CATALOG_PATH` to its actual generated catalog path; signature verification is a separate existing gate.
-Observable result: Exact reviewed inventory and maximum serializer fixture fit one MiB; changed catalog bytes are rejected.
+Observable result: Exact reviewed inventory and maximum serializer fixture fit one MiB. Changes to reviewed agent or target identities are rejected.
 Evidence boundary: Host serializer and inventory comparison, not signature trust or Android behavior.
 
 
@@ -658,10 +658,10 @@ Startup diagnostics SHALL use normalized shared identity and target references, 
 - **WHEN** legal maximum catalog combinations or optional serialized bytes exhaust diagnostic capacity
 - **THEN** diagnostic evidence becomes unavailable without enlarging limits or losing the base status
 
-# Gate: cargo test --manifest-path daemon/Cargo.toml status::tests::current_signed_beta1_inventory_fits_resident_budget -- --exact
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject status::tests::current_beta1_inventory_fits_resident_budget -- --exact
 Gate contract: Optional startup diagnostics preserve existing status budgets and commands.
 Maps: Requirement `Optional startup diagnostics preserve existing status budgets and commands`; Scenario `Current beta1 serializer and consumer remain compatible`.
-Preconditions: The actual Status serializer uses the retained signed beta1 catalog inventory, maximum base details and bounded typed startup rows.
+Preconditions: The actual Status serializer uses the retained beta1 release catalog inventory, maximum base details and bounded typed startup rows.
 Observable result: Current finite-target serialized bytes and canonical management admission match; string revisions retain their exact values and the existing 1 MiB limit holds.
 Evidence boundary: Host actual serializer and native consumer. Fixture semantics are synthetic and do not constitute Android or CAN acceptance; the paired product host regression proves cross-language shape separately.
 
