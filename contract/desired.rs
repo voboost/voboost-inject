@@ -34,11 +34,78 @@ impl Stamp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Group {
+    EnglishLocalization,
+    RussianLocalization,
+    Vehicle,
+    Interface,
+    Cluster,
+    Unstable,
+    Media,
+    System,
+}
+
+impl Group {
+    pub const ALL: [Self; 8] = [
+        Self::EnglishLocalization,
+        Self::RussianLocalization,
+        Self::Vehicle,
+        Self::Interface,
+        Self::Cluster,
+        Self::Unstable,
+        Self::Media,
+        Self::System,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::EnglishLocalization => "english-localization",
+            Self::RussianLocalization => "russian-localization",
+            Self::Vehicle => "vehicle",
+            Self::Interface => "interface",
+            Self::Cluster => "cluster",
+            Self::Unstable => "unstable",
+            Self::Media => "media",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|group| group.id() == id)
+    }
+
+    pub const fn default_when_missing(self) -> bool {
+        !matches!(self, Self::Cluster)
+    }
+
+    /// Presentation sections are derived from the verified checkbox catalog.
+    pub fn for_agent(id: &str, category: Option<&str>) -> Self {
+        match id {
+            "i18n-en" | "keyboard-en" => Self::EnglishLocalization,
+            "i18n-ru" | "keyboard-ru" | "font-cyrillic" => Self::RussianLocalization,
+            "settings-engineering-menu" | "login-activation-skip" => Self::System,
+            "media-apps"
+            | "media-popup-external-apps"
+            | "steering-media-app-switcher"
+            | "steering-media-session"
+            | "vehicle-lighting-rhythm-external-media" => Self::Media,
+            _ => match category {
+                Some("vehicle") => Self::Vehicle,
+                Some("interface") => Self::Interface,
+                _ => Self::Unstable,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Field {
     Startup,
     Enabled { agent: String },
+    Group { group: Group },
     Option { agent: String, key: String },
     LauncherItemVisibility { identity: String },
     LauncherAppPreference { identity: String, key: String },
@@ -49,6 +116,9 @@ impl Field {
         let parts: Vec<_> = path.split('/').collect();
         let field = match parts.as_slice() {
             ["startup"] => Self::Startup,
+            ["groups", group] => Self::Group {
+                group: Group::parse(group)?,
+            },
             ["agents", agent, "enabled"] => Self::Enabled {
                 agent: (*agent).into(),
             },
@@ -73,7 +143,7 @@ impl Field {
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::Startup => true,
+            Self::Startup | Self::Group { .. } => true,
             Self::Enabled { agent } => super::runtime_owner::valid_source(agent),
             Self::Option { agent, key } => {
                 super::runtime_owner::valid_source(agent)
@@ -92,6 +162,7 @@ impl Field {
     pub fn path(&self) -> String {
         match self {
             Self::Startup => "startup".into(),
+            Self::Group { group } => format!("groups/{}", group.id()),
             Self::Enabled { agent } => format!("agents/{agent}/enabled"),
             Self::Option { agent, key } => format!("agents/{agent}/options/{key}"),
             Self::LauncherItemVisibility { identity } => {
@@ -107,7 +178,7 @@ impl Field {
         self.valid()
             && match self {
                 Self::Startup => matches!(value.as_str(), Some("none" | "hidden" | "interface")),
-                Self::Enabled { .. } => value.is_boolean(),
+                Self::Enabled { .. } | Self::Group { .. } => value.is_boolean(),
                 Self::Option { .. } => !value.is_null(),
                 Self::LauncherItemVisibility { .. } => value.is_boolean(),
                 Self::LauncherAppPreference { key, .. } => match key.as_str() {
@@ -179,6 +250,8 @@ pub struct Config {
     schema_version: u32,
     pub startup: String,
     pub agents: BTreeMap<String, Agent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<Group, bool>,
     pub user_revision: u64,
     pub field_revisions: BTreeMap<String, Stamp>,
 }
@@ -191,6 +264,14 @@ pub struct Agent {
 }
 
 impl Config {
+    pub fn group_enabled(&self, group: Group) -> bool {
+        // A retained document predating section switches already runs its selected agents.
+        self.groups
+            .get(&group)
+            .copied()
+            .unwrap_or_else(|| group.default_when_missing())
+    }
+
     /// All unstamped values must be exactly the trusted product defaults.
     pub fn verify_defaults(&self, defaults: &[u8]) -> io::Result<()> {
         self.validate()?;
@@ -360,6 +441,7 @@ impl Config {
             schema_version: CONFIG_SCHEMA,
             startup: startup.into(),
             agents,
+            groups: BTreeMap::new(),
             user_revision: 0,
             field_revisions: BTreeMap::new(),
         };
@@ -414,6 +496,9 @@ impl Config {
         }
         for (path, stamp) in &self.field_revisions {
             if !Field::from_path(path).is_some_and(|field| {
+                if let Field::Group { group } = field {
+                    return self.groups.contains_key(&group);
+                }
                 self.value_at(path)
                     .is_some_and(|value| field.accepts(&value))
             }) || !stamp.valid(self.user_revision)
@@ -427,6 +512,7 @@ impl Config {
     pub fn value_at(&self, path: &str) -> Option<Value> {
         match Field::from_path(path)? {
             Field::Startup => Some(self.startup.clone().into()),
+            Field::Group { group } => Some(self.group_enabled(group).into()),
             Field::Enabled { agent } => Some(self.agents.get(&agent)?.enabled.into()),
             Field::Option { agent, key } => self.agents.get(&agent)?.options.get(&key).cloned(),
             Field::LauncherItemVisibility { identity } => self
@@ -589,6 +675,14 @@ impl Config {
                     .as_str()
                     .ok_or_else(|| invalid("invalid startup"))?
                     .into()
+            }
+            Field::Group { group } => {
+                self.groups.insert(
+                    *group,
+                    value
+                        .as_bool()
+                        .ok_or_else(|| invalid("invalid group selection"))?,
+                );
             }
             Field::Enabled { agent } => {
                 self.agents

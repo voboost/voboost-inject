@@ -15,7 +15,7 @@ pub(super) fn route(
     let kind = header.next()?;
     if !matches!(
         kind,
-        "checkbox" | "radio" | "option" | "owned-intent" | "desired-read"
+        "checkbox" | "group" | "radio" | "option" | "owned-intent" | "desired-read"
     ) {
         return None;
     }
@@ -56,7 +56,7 @@ pub(crate) fn route_with(
     let kind = parts.next()?;
     if !matches!(
         kind,
-        "checkbox" | "radio" | "option" | "owned-intent" | "desired-read"
+        "checkbox" | "group" | "radio" | "option" | "owned-intent" | "desired-read"
     ) {
         return None;
     }
@@ -87,8 +87,15 @@ pub(crate) fn route_with(
             "desired-read" if settings && key == "field" => {
                 (serde_json::from_str::<Field>(raw).ok()?, Value::Null)
             }
-            "checkbox" if settings => (
-                Field::Enabled { agent: key.into() },
+            "checkbox" | "group" if settings => (
+                if kind == "group" {
+                    match Field::from_path(key)? {
+                        field @ Field::Group { .. } => field,
+                        _ => return None,
+                    }
+                } else {
+                    Field::Enabled { agent: key.into() }
+                },
                 match raw {
                     "true" => true.into(),
                     "false" => false.into(),
@@ -162,27 +169,8 @@ pub(crate) fn route_with(
         else {
             return None;
         };
-        let config: Value = serde_json::from_str(&config).ok()?;
-        let value = match &field {
-            Field::Startup => config.get("startup")?,
-            Field::Enabled { agent } => config.get("agents")?.get(agent)?.get("enabled")?,
-            Field::Option { agent, key } => {
-                config.get("agents")?.get(agent)?.get("options")?.get(key)?
-            }
-            Field::LauncherItemVisibility { identity } => config
-                .get("agents")?
-                .get("launcher")?
-                .get("options")?
-                .get("itemVisibility")?
-                .get(identity)?,
-            Field::LauncherAppPreference { identity, key } => config
-                .get("agents")?
-                .get("launcher")?
-                .get("options")?
-                .get("appPreferences")?
-                .get(identity)?
-                .get(key)?,
-        };
+        let config = voboost_contract::desired::Config::decode(config.as_bytes()).ok()?;
+        let value = config.value_at(&field.path())?;
         let receipt = serde_json::json!({"requestId":request_id,"userRevision":revision,
             "disposition":disposition,"field":field,"value":value});
         let frame = format!("U|{request_id}|{}\n", serde_json::to_string(&receipt).ok()?);
