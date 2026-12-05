@@ -20,6 +20,19 @@ assert.ok(rules.includes('{ "voboost", "tmpfs", "file", "voboost_tmpfs", 0 }'));
 assert.equal(permissions("tmpfs", "file").size, 0, "ART cannot read or write generic tmpfs files");
 assert.deepEqual([...permissions("qg_data_file", "dir")].sort(), ["getattr", "search"]);
 assert.equal(permissions("qg_data_file", "file").size, 0, "OEM volumes share this label");
+// Variant B: the account file alone gets a genfs label of its own.
+assert.ok(rules.includes('{ "private", "/configs/token/accountInfo", "voboost_account_info_file" }'), "the account path is labelled by genfs, never by file_contexts");
+assert.deepEqual([...permissions("voboost_account_info_file", "file")].sort(), ["getattr", "open", "read"], "the dedicated account file is read-only for the daemon");
+assert.equal(permissions("voboost_account_info_file", "dir").size + permissions("voboost_account_info_file", "lnk_file").size, 0, "the account file grants no directory or link class");
+// Stock regular-file rights carry over for exactly the stock sources (f0506h 6.0.3 policy v30).
+const stockWriters = ["crash_dump", "mediaserver", "platform_app", "qg_service", "shell", "system_app"];
+const fullFile = ["append", "create", "getattr", "ioctl", "lock", "map", "open", "read", "rename", "setattr", "unlink", "write"];
+const accountSources = new Set([...rules.matchAll(/\{ "([a-z_0-9]+)", "voboost_account_info_file", "file", vr_perms_\d+, \d+ \}/g)].map((match) => match[1]));
+assert.deepEqual([...accountSources].sort(), ["crash_dump", "init", "mediaextractor", "mediaserver", "platform_app", "qg_service", "shell", "su", "system_app", "vendor_init", "voboost"].sort(), "nobody beyond the stock sources and the daemon reaches the account file");
+for (const source of stockWriters) assert.deepEqual([...permissions("voboost_account_info_file", "file", source)].sort(), fullFile, `${source} keeps its stock writer rights`);
+assert.deepEqual([...permissions("voboost_account_info_file", "file", "su")].sort(), [...fullFile, "relabelto"].sort(), "su keeps its stock writer and relabel rights");
+assert.deepEqual([...permissions("voboost_account_info_file", "file", "mediaextractor")].sort(), ["getattr", "ioctl", "lock", "map", "open", "read"], "mediaextractor keeps its stock read-only rights");
+for (const source of ["init", "vendor_init"]) assert.deepEqual([...permissions("voboost_account_info_file", "file", source)].sort(), ["create", "getattr", "open", "read", "relabelfrom", "relabelto", "setattr", "unlink", "write"], `${source} keeps its generic file_type rights`);
 assert.deepEqual([...permissions("system_app_data_file", "dir")].sort(), ["getattr", "search"]);
 assert.equal(permissions("system_app_data_file", "file").size, 0, "OEM package traversal grants no file access");
 assert.deepEqual([...permissions("can_early_token_dir", "dir")].sort(), ["getattr", "search"]);

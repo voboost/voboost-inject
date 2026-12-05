@@ -1050,6 +1050,221 @@ static int resident_target_domain_is_exact(policydb_t *pdb) {
     return 1;
 }
 
+/* Stock regular-file rights on the OEM volume label, captured before
+ * injection: every AVTAB_ALLOWED entry of class file targeting qg_data_file
+ * in the unconditional and conditional tables. */
+#define STOCK_SOURCES_MAX 32
+static struct { uint32_t source; uint32_t data; } stock_file_rights[STOCK_SOURCES_MAX];
+static unsigned stock_file_rights_count;
+
+/* Symbol name for any type value, attribute or not. */
+static const char *any_type_name(policydb_t *pdb, uint32_t value) {
+    hashtab_t table = pdb->p_types.table;
+    for (unsigned bucket = 0; bucket < table->size; ++bucket)
+        for (hashtab_ptr_t node = table->htable[bucket]; node; node = node->next)
+            if (((type_datum_t *)node->datum)->s.value == value) return node->key;
+    fprintf(stderr, "FAIL: missing type name for value %u\n", value);
+    exit(1);
+}
+
+static void snapshot_stock_file_rights(policydb_t *pdb) {
+    uint32_t target = type_value(pdb, "qg_data_file");
+    class_datum_t *cls = hashtab_search(pdb->p_classes.table, "file");
+    if (!target || !cls) { fprintf(stderr, "FAIL: stock qg_data_file:file absent\n"); exit(1); }
+    avtab_t *tables[] = { &pdb->te_avtab, &pdb->te_cond_avtab };
+    for (unsigned t = 0; t < 2; t++)
+        for (unsigned bucket = 0; bucket < tables[t]->nslot; ++bucket)
+            for (avtab_ptr_t node = tables[t]->htable[bucket]; node; node = node->next) {
+                if (node->key.target_type != target ||
+                    node->key.target_class != cls->s.value) continue;
+                /* xperm or audit entries would need a carry-over of their own. */
+                if (node->key.specified != AVTAB_ALLOWED) {
+                    fprintf(stderr, "FAIL: stock qg_data_file:file entry kind 0x%x from %s\n",
+                            node->key.specified,
+                            any_type_name(pdb, node->key.source_type)); exit(1);
+                }
+                unsigned i;
+                for (i = 0; i < stock_file_rights_count &&
+                           stock_file_rights[i].source != node->key.source_type; i++) {}
+                if (i == stock_file_rights_count) {
+                    if (stock_file_rights_count == STOCK_SOURCES_MAX) {
+                        fprintf(stderr, "FAIL: too many stock qg_data_file sources\n"); exit(1);
+                    }
+                    stock_file_rights[stock_file_rights_count].source = node->key.source_type;
+                    stock_file_rights[stock_file_rights_count].data = 0;
+                    stock_file_rights_count++;
+                }
+                stock_file_rights[i].data |= node->datum.data;
+            }
+    printf("stock qg_data_file:file sources=%u\n", stock_file_rights_count);
+    for (unsigned i = 0; i < stock_file_rights_count; i++) {
+        type_datum_t *source = pdb->type_val_to_struct[stock_file_rights[i].source - 1];
+        printf("  stock %s%s:file 0x%x\n", any_type_name(pdb, stock_file_rights[i].source),
+               source->flavor == TYPE_ATTRIB ? "(attribute)" : "", stock_file_rights[i].data);
+    }
+}
+
+/* Effective class permissions of one concrete source on one concrete target:
+ * the kernel-style attribute walk of effective_allow_has, returning bits. */
+static uint32_t effective_allowed_bits(policydb_t *pdb, uint32_t source_value,
+                                       uint32_t target_value, class_datum_t *cls) {
+    struct sepol_av_decision decision = {0};
+    avtab_key_t key = { .target_class = (uint16_t)cls->s.value, .specified = AVTAB_AV };
+    ebitmap_t *source_attributes = &pdb->type_attr_map[source_value - 1];
+    ebitmap_t *target_attributes = &pdb->type_attr_map[target_value - 1];
+    ebitmap_node_t *source_node, *target_node;
+    unsigned int source_bit, target_bit;
+    ebitmap_for_each_bit(source_attributes, source_node, source_bit) {
+        if (!ebitmap_node_get_bit(source_node, source_bit)) continue;
+        ebitmap_for_each_bit(target_attributes, target_node, target_bit) {
+            if (!ebitmap_node_get_bit(target_node, target_bit)) continue;
+            key.source_type = (uint16_t)(source_bit + 1);
+            key.target_type = (uint16_t)(target_bit + 1);
+            for (avtab_ptr_t node = avtab_search_node(&pdb->te_avtab, &key);
+                 node; node = avtab_search_node_next(node, key.specified))
+                if (node->key.specified == AVTAB_ALLOWED) decision.allowed |= node->datum.data;
+            cond_compute_av(&pdb->te_cond_avtab, &key, &decision);
+        }
+    }
+    return decision.allowed;
+}
+
+/* The OEM account file keeps exactly the stock regular-file rights of the
+ * volume label for every concrete type of the firmware, gains only the
+ * resident's read (with its init bounds mirror), and its genfs entry is the
+ * first prefix match for its path alone while neighbours keep the stock label. */
+static void require_account_info_genfs(policydb_t *pdb) {
+    const char *label = "voboost_account_info_file";
+    uint32_t account = type_value(pdb, label), stock = type_value(pdb, "qg_data_file");
+    uint32_t voboost = type_value(pdb, "voboost"), init = type_value(pdb, "init");
+    class_datum_t *cls = hashtab_search(pdb->p_classes.table, "file");
+    uint32_t readonly = permission_bit(cls, "read") | permission_bit(cls, "open") |
+                        permission_bit(cls, "getattr");
+    if (!account || !stock || !voboost || !init || !cls || !readonly) {
+        fprintf(stderr, "FAIL: account label symbols\n"); exit(1);
+    }
+    /* 1. Every stock entry (attribute-keyed ones included) is carried with
+     * all its bits under the same source key. */
+    for (unsigned i = 0; i < stock_file_rights_count; i++) {
+        avtab_key_t key = {
+            .source_type = (uint16_t)stock_file_rights[i].source,
+            .target_type = (uint16_t)account,
+            .target_class = (uint16_t)cls->s.value,
+            .specified = AVTAB_ALLOWED,
+        };
+        avtab_datum_t *datum = avtab_search(&pdb->te_avtab, &key);
+        if (!datum || (datum->data & stock_file_rights[i].data) != stock_file_rights[i].data) {
+            fprintf(stderr, "FAIL: %s loses stock file rights on %s\n",
+                    any_type_name(pdb, stock_file_rights[i].source), label); exit(1);
+        }
+    }
+    /* 2. Structure: one file ALLOWED entry per stock source plus the
+     * resident; nothing conditional, no transition or xperm entry. */
+    unsigned entries = 0;
+    for (unsigned bucket = 0; bucket < pdb->te_avtab.nslot; ++bucket)
+        for (avtab_ptr_t node = pdb->te_avtab.htable[bucket]; node; node = node->next) {
+            if (node->key.target_type != account) continue;
+            unsigned i;
+            for (i = 0; i < stock_file_rights_count &&
+                       stock_file_rights[i].source != node->key.source_type; i++) {}
+            int carried = i < stock_file_rights_count &&
+                          node->key.target_class == cls->s.value &&
+                          node->key.specified == AVTAB_ALLOWED &&
+                          !(node->datum.data & ~stock_file_rights[i].data);
+            int resident = node->key.source_type == voboost &&
+                           node->key.target_class == cls->s.value &&
+                           node->key.specified == AVTAB_ALLOWED &&
+                           !(node->datum.data & ~readonly);
+            if (!carried && !resident) {
+                fprintf(stderr,
+                        "FAIL: %s wider than stock: source %s class %u specified 0x%x data 0x%x\n",
+                        label, any_type_name(pdb, node->key.source_type),
+                        node->key.target_class, node->key.specified,
+                        node->datum.data); exit(1);
+            }
+            entries++;
+        }
+    for (unsigned bucket = 0; bucket < pdb->te_cond_avtab.nslot; ++bucket)
+        for (avtab_ptr_t node = pdb->te_cond_avtab.htable[bucket]; node; node = node->next)
+            if (node->key.target_type == account) {
+                fprintf(stderr, "FAIL: conditional rule on %s\n", label); exit(1);
+            }
+    /* init is both a stock source and the bounds mirror of the resident
+     * read, so it needs no extra entry. */
+    if (entries != stock_file_rights_count + 1) {
+        fprintf(stderr, "FAIL: %s has %u entries, expected %u\n", label, entries,
+                stock_file_rights_count + 1); exit(1);
+    }
+    /* 3. Kernel-style effective rights of every concrete type: nobody loses
+     * a stock file right on the inode at that path, and nobody gains more
+     * than the resident's read (voboost) or its init bounds mirror. */
+    unsigned checked = 0;
+    for (unsigned bucket = 0; bucket < pdb->p_types.table->size; ++bucket) {
+        for (hashtab_ptr_t node = pdb->p_types.table->htable[bucket]; node; node = node->next) {
+            type_datum_t *type = node->datum;
+            if (type->flavor != TYPE_TYPE) continue;
+            uint32_t before = effective_allowed_bits(pdb, type->s.value, stock, cls);
+            uint32_t after = effective_allowed_bits(pdb, type->s.value, account, cls);
+            uint32_t resident_read =
+                (type->s.value == voboost || type->s.value == init) ? readonly : 0;
+            if ((before & ~after) || (after & ~(before | resident_read))) {
+                fprintf(stderr, "FAIL: %s %s: stock 0x%x, account 0x%x\n", node->key, label,
+                        before, after);
+                exit(1);
+            }
+            checked++;
+        }
+    }
+    if (effective_allowed_bits(pdb, voboost, stock, cls) ||
+        effective_allowed_bits(pdb, voboost, account, cls) != readonly) {
+        fprintf(stderr, "FAIL: resident account-file read scope\n"); exit(1);
+    }
+    /* 4. genfs: the entry is the first prefix match for its path only, with
+     * the stock user, role and MLS range; the volume root is untouched. */
+    genfs_t *genfs = pdb->genfs;
+    for (; genfs && strcmp(genfs->fstype, "private"); genfs = genfs->next) {}
+    if (!genfs || !genfs->head || strcmp(genfs->head->u.name, "/configs/token/accountInfo") ||
+        genfs->head->v.sclass || genfs->head->context[0].type != account ||
+        !genfs->head->next || strcmp(genfs->head->next->u.name, "/") ||
+        genfs->head->next->context[0].type != stock || genfs->head->next->next) {
+        fprintf(stderr, "FAIL: genfs private entries\n"); exit(1);
+    }
+    context_struct_t *own = &genfs->head->context[0], *root = &genfs->head->next->context[0];
+    /* libsepol ebitmap_cmp returns 1 when the bitmaps are equal. */
+    if (own->user != root->user || own->role != root->role ||
+        own->range.level[0].sens != root->range.level[0].sens ||
+        own->range.level[1].sens != root->range.level[1].sens ||
+        !ebitmap_cmp(&own->range.level[0].cat, &root->range.level[0].cat) ||
+        !ebitmap_cmp(&own->range.level[1].cat, &root->range.level[1].cat)) {
+        fprintf(stderr, "FAIL: account genfs context differs from stock beyond the type\n");
+        exit(1);
+    }
+    /* 5. The stock label's MLS trusted-object membership carries over to the
+     * constraint name lists wherever the known patched generation file is. */
+    uint32_t generation = type_value(pdb, "voboost_generation_file");
+    for (constraint_node_t *c = cls->constraints; c; c = c->next)
+        for (constraint_expr_t *e = c->expr; e; e = e->next) {
+            if (e->expr_type != CEXPR_NAMES || !(e->attr & CEXPR_TYPE) ||
+                !(e->attr & CEXPR_TARGET)) continue;
+            if (ebitmap_get_bit(&e->names, generation - 1) &&
+                !ebitmap_get_bit(&e->names, account - 1)) {
+                fprintf(stderr,
+                        "FAIL: %s missing from an MLS file constraint patched for mlstrustedobject\n",
+                        label); exit(1);
+            }
+        }
+    const char *attributes[] = { "file_type", "data_file_type", "mlstrustedobject" };
+    for (unsigned i = 0; i < sizeof(attributes) / sizeof(attributes[0]); i++)
+        if (!ebitmap_get_bit(&pdb->type_attr_map[account - 1],
+                             type_value(pdb, attributes[i]) - 1)) {
+            fprintf(stderr, "FAIL: %s not in %s\n", label, attributes[i]); exit(1);
+        }
+    printf("account genfs label ok: %u stock sources carried, %u entries, "
+           "%u types keep stock file rights, resident read-only, "
+           "first prefix match, MLS trusted object\n",
+           stock_file_rights_count, entries, checked);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <policy-dump>\n", argv[0]); return 2;
@@ -1060,6 +1275,7 @@ int main(int argc, char **argv) {
     policydb_t *pdb = read_mem(buf, len);
     printf("read ok: vers=%d types=%u avtab nel=%u\n",
            pdb->policyvers, pdb->p_types.nprim, pdb->te_avtab.nel);
+    snapshot_stock_file_rights(pdb);
     /* Types and attributes share this policy symbol table. Check before injection. */
     if (hashtab_search(pdb->p_types.table, "voboost") ||
         hashtab_search(pdb->p_types.table, "voboost_exec")) {
@@ -1249,6 +1465,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: voboost_policy_inject\n");
         return 1;
     }
+    require_account_info_genfs(pdb);
     /* Normal RRO permissions: exercise actual OEM bounds. */
     if (!filename_transition_has(pdb, "voboost_install", "vendor_overlay_file", "file",
                                  ".voboost-setting-ru.apk.staged", "voboost_resource_overlay_file") ||
@@ -1931,6 +2148,7 @@ int main(int argc, char **argv) {
     require_ota_socket_isolation(pdb3);
     require_lifecycle_block_ioctls(pdb3);
     require_native_can_and_pid_metadata(pdb3);
+    require_account_info_genfs(pdb3);
     if (voboost_policy_applied(pdb3) == 0) {
         fprintf(stderr, "FAIL: injected policy not detected after write+re-read\n");
         return 1;

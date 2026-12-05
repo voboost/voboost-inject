@@ -172,6 +172,18 @@ static void build_base(policydb_t *p) {
             p->type_val_to_struct[d->s.value - 1] = d;
         }
     }
+    /* The OEM "private" volume labels its whole tree through one genfs entry. */
+    genfs_t *privatefs = calloc(1, sizeof(*privatefs));
+    ocontext_t *root = calloc(1, sizeof(*root));
+    privatefs->fstype = strdup("private");
+    root->u.name = strdup("/");
+    root->context[0].user = 1;
+    root->context[0].role = p->role_val_to_struct[0]->s.value;
+    root->context[0].type =
+        ((type_datum_t *)hashtab_search(p->symtab[SYM_TYPES].table,
+                                        (hashtab_key_t)"qg_data_file"))->s.value;
+    privatefs->head = root;
+    p->genfs = privatefs;
 }
 
 /* --- helpers over the patched policy ------------------------------------ */
@@ -211,6 +223,42 @@ static uint32_t bit_for(policydb_t *p, const char *cls_name, const char *perm) {
     return d ? 1u << (d->s.value - 1) : 0;
 }
 
+/* The genfscon is firmware-optional: it narrows the label the firmware gives
+ * the path today and must not invent or replace a firmware label. */
+static void test_genfscon_firmware_optional(void) {
+    /* A path the firmware already labels exactly keeps that label: the TE
+     * carry-over is written against the stock volume label and would not
+     * match an OEM-specific type. Nothing is duplicated or replaced. */
+    policydb_t labelled;
+    CHECK(policydb_init(&labelled) == 0, "firmware-labelled policy initializes");
+    build_base(&labelled);
+    free(labelled.genfs->head->u.name);
+    labelled.genfs->head->u.name = strdup("/configs/token/accountInfo");
+    labelled.policyvers = POLICYDB_VERSION_MAX;
+    CHECK(voboost_policy_inject(&labelled) == 0,
+          "inject tolerates a firmware-labelled account path");
+    CHECK(labelled.genfs->head->next == NULL &&
+              !strcmp(labelled.genfs->head->u.name, "/configs/token/accountInfo") &&
+              labelled.genfs->head->context[0].type == val(&labelled, "qg_data_file"),
+          "firmware-labelled account path is neither duplicated nor relabelled");
+
+    /* Without the firmware filesystem type there is nothing to label. */
+    policydb_t absent;
+    CHECK(policydb_init(&absent) == 0, "no-volume policy initializes");
+    build_base(&absent);
+    free(absent.genfs->head->u.name);
+    free(absent.genfs->head);
+    free(absent.genfs->fstype);
+    free(absent.genfs);
+    absent.genfs = NULL;
+    absent.policyvers = POLICYDB_VERSION_MAX;
+    CHECK(voboost_policy_inject(&absent) == 0 && absent.genfs == NULL,
+          "absent firmware volume skips the genfscon");
+    CHECK(allow_present(&absent, "voboost", "voboost_account_info_file", "file",
+                        bit_for(&absent, "file", "read")),
+          "the dedicated type and its rules are still created");
+}
+
 static void test_firmware_type_preservation(void) {
     policydb_t baseline, previous;
     CHECK(policydb_init(&baseline) == 0, "baseline policy initializes");
@@ -248,6 +296,7 @@ static void test_firmware_type_preservation(void) {
 }
 
 int main(void) {
+    test_genfscon_firmware_optional();
     test_firmware_type_preservation();
     policydb_t pdb;
     policydb_init(&pdb);
@@ -273,6 +322,49 @@ int main(void) {
               !allow_present(&pdb, "voboost", "qg_data_file", "file",
                              bit_for(&pdb, "file", "read")),
           "shared OEM label permits directory traversal only");
+    /* The account file carries its own genfs label ahead of the stock volume
+     * root; the daemon holds only file read/open/getattr on the new type. */
+    genfs_t *privatefs = pdb.genfs;
+    uint32_t account = val(&pdb, "voboost_account_info_file");
+    CHECK(privatefs && !strcmp(privatefs->fstype, "private") && privatefs->head &&
+              !strcmp(privatefs->head->u.name, "/configs/token/accountInfo") &&
+              privatefs->head->v.sclass == 0 &&
+              privatefs->head->context[0].type == account &&
+              privatefs->head->next && !strcmp(privatefs->head->next->u.name, "/") &&
+              privatefs->head->next->next == NULL &&
+              privatefs->head->next->context[0].type == val(&pdb, "qg_data_file") &&
+              privatefs->head->context[0].user == privatefs->head->next->context[0].user &&
+              privatefs->head->context[0].role == privatefs->head->next->context[0].role,
+          "genfscon labels only the account path ahead of the stock volume root");
+    CHECK(allow_present(&pdb, "voboost", "voboost_account_info_file", "file",
+                        bit_for(&pdb, "file", "read") | bit_for(&pdb, "file", "open") |
+                        bit_for(&pdb, "file", "getattr")) &&
+              !allow_present(&pdb, "voboost", "voboost_account_info_file", "file",
+                             bit_for(&pdb, "file", "write") | bit_for(&pdb, "file", "execute") |
+                             bit_for(&pdb, "file", "map") | bit_for(&pdb, "file", "lock") |
+                             bit_for(&pdb, "file", "append") | bit_for(&pdb, "file", "unlink")),
+          "daemon only opens and reads the dedicated account file");
+    CHECK(!allow_present(&pdb, "voboost", "voboost_account_info_file", "dir",
+                         bit_for(&pdb, "dir", "search")) &&
+              !allow_present(&pdb, "voboost", "voboost_account_info_file", "lnk_file",
+                             bit_for(&pdb, "lnk_file", "read")),
+          "daemon holds no directory or link class on the account file type");
+    CHECK(allow_present(&pdb, "platform_app", "voboost_account_info_file", "file",
+                        bit_for(&pdb, "file", "write") | bit_for(&pdb, "file", "create") |
+                        bit_for(&pdb, "file", "setattr") | bit_for(&pdb, "file", "unlink") |
+                        bit_for(&pdb, "file", "rename")) &&
+              allow_present(&pdb, "system_app", "voboost_account_info_file", "file",
+                        bit_for(&pdb, "file", "read") | bit_for(&pdb, "file", "open") |
+                        bit_for(&pdb, "file", "ioctl")) &&
+              allow_present(&pdb, "su", "voboost_account_info_file", "file",
+                        bit_for(&pdb, "file", "relabelto")) &&
+              allow_present(&pdb, "init", "voboost_account_info_file", "file",
+                        bit_for(&pdb, "file", "relabelfrom") | bit_for(&pdb, "file", "relabelto") |
+                        bit_for(&pdb, "file", "read")),
+          "OEM writers, su and init keep their stock regular-file rights");
+    CHECK(ebitmap_get_bit(&pdb.type_attr_map[account - 1], val(&pdb, "mlstrustedobject") - 1) &&
+              ebitmap_get_bit(&pdb.attr_type_map[val(&pdb, "mlstrustedobject") - 1], account - 1),
+          "account file is an MLS trusted object like the stock label");
     /* This platform has block devices but no OEM vdh_device target. */
     CHECK(get_type(&pdb, "vdh_device") == NULL, "optional OEM NV type is not manufactured");
     CHECK(!allow_present(&pdb, "voboost", "block_device", "blk_file",
@@ -737,6 +829,8 @@ int main(void) {
     /* Idempotency: second inject is a no-op that keeps the policy valid. */
     CHECK(voboost_policy_inject(&pdb) == 0, "second inject succeeds");
     CHECK(val(&pdb, "voboost") == v, "no duplicate voboost type");
+    CHECK(privatefs->head->next->next == NULL && privatefs->head->context[0].type == account,
+          "second inject keeps the single genfs entry");
 
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

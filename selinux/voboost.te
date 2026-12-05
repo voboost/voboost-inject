@@ -1588,6 +1588,28 @@ allow voboost servicemanager:file { open read getattr };
 # The OEM label is shared by several volumes; it grants no file reads.
 allow voboost tmpfs:dir search;
 allow voboost qg_data_file:dir { search getattr };
+# The guest-session flag itself: /private/configs/token/accountInfo on the OEM
+# "private" volume. The stock genfs entry labels seven whole volumes, so a longer
+# genfscon prefix moves this one regular file to a dedicated type and the daemon
+# reads exactly it: no login tokens, keys or neighbouring volume. The injector
+# copies user, role and MLS range from the stock entry that labels the path.
+type voboost_account_info_file;
+typeattribute voboost_account_info_file file_type;
+typeattribute voboost_account_info_file data_file_type;
+# Stock qg_data_file is an MLS trusted object; the carry-over keeps that membership.
+typeattribute voboost_account_info_file mlstrustedobject;
+genfscon private /configs/token/accountInfo u:object_r:voboost_account_info_file:s0;
+allow voboost voboost_account_info_file:file { read open getattr };
+# The stock regular-file rights carry over unchanged for every domain the
+# firmware grants on qg_data_file (f0506h 6.0.3 policy v30): UserCenter rewrites
+# the file on every boot and login, CanBusService and the providers read it,
+# init/vendor_init keep their generic file_type rights, and qg_service is the
+# firmware attribute of the OEM uevents daemon. Directory and link classes stay
+# with the parent directories, which keep the stock label.
+allow mediaextractor voboost_account_info_file:file { ioctl read getattr lock map open };
+allow { init vendor_init } voboost_account_info_file:file { open create write relabelfrom unlink getattr setattr read relabelto };
+allow { crash_dump mediaserver platform_app qg_service shell system_app } voboost_account_info_file:file { ioctl read write create getattr setattr lock append map unlink rename open };
+allow su voboost_account_info_file:file { ioctl read write create getattr setattr lock append map unlink rename open relabelto };
 # Canonicalizing the OEM settings database path reads metadata from its package directory.
 allow voboost system_app_data_file:dir { search getattr };
 # The prepared early-settings fixture provides dedicated labels. They are

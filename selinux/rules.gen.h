@@ -2,17 +2,19 @@
 
 #pragma once
 
-#define VR_TYPES_COUNT 31
-#define VR_ALLOWS_COUNT 718
+#define VR_TYPES_COUNT 32
+#define VR_ALLOWS_COUNT 729
 #define VR_TRANSITIONS_COUNT 56
 #define VR_DONTAUDITS_COUNT 3
 #define VR_IOCTL_ALLOWS_COUNT 1
+#define VR_GENFSCONS_COUNT 1
 
 typedef struct { const char *name; const char *const *attrs; unsigned attrs_len; } vr_type;
 typedef struct { const char *src, *tgt, *cls; const char *const *perms; unsigned perms_len; } vr_allow;
 typedef struct { const char *src, *tgt, *cls, *new_type, *filename; } vr_transition;
 typedef struct { const char *src, *tgt, *cls; const char *const *perms; unsigned perms_len; } vr_dontaudit;
 typedef struct { const char *src, *tgt, *cls; const unsigned short *commands; unsigned commands_len; } vr_ioctl_allow;
+typedef struct { const char *fstype, *path, *type; } vr_genfscon;
 
 static const char *const vr_attrs_voboost[] = { "domain", "mlstrustedsubject" };
 static const unsigned vr_attrs_voboost_len = 2;
@@ -72,6 +74,8 @@ static const char *const vr_attrs_voboost_init_rollback_file[] = { "file_type" }
 static const unsigned vr_attrs_voboost_init_rollback_file_len = 1;
 static const char *const vr_attrs_voboost_tmpfs[] = { "file_type" };
 static const unsigned vr_attrs_voboost_tmpfs_len = 1;
+static const char *const vr_attrs_voboost_account_info_file[] = { "file_type", "data_file_type", "mlstrustedobject" };
+static const unsigned vr_attrs_voboost_account_info_file_len = 3;
 static const char *const vr_attrs_voboost_resource_overlay_file[] = { "file_type", "vendor_file_type" };
 static const unsigned vr_attrs_voboost_resource_overlay_file_len = 2;
 static const char *const vr_attrs_voboost_resource_journal_file[] = { "file_type", "data_file_type" };
@@ -107,6 +111,7 @@ static const vr_type vr_types[] = {
     { "voboost_icu_file", vr_attrs_voboost_icu_file, vr_attrs_voboost_icu_file_len },
     { "voboost_init_rollback_file", vr_attrs_voboost_init_rollback_file, vr_attrs_voboost_init_rollback_file_len },
     { "voboost_tmpfs", vr_attrs_voboost_tmpfs, vr_attrs_voboost_tmpfs_len },
+    { "voboost_account_info_file", vr_attrs_voboost_account_info_file, vr_attrs_voboost_account_info_file_len },
     { "voboost_resource_overlay_file", vr_attrs_voboost_resource_overlay_file, vr_attrs_voboost_resource_overlay_file_len },
     { "voboost_resource_journal_file", vr_attrs_voboost_resource_journal_file, vr_attrs_voboost_resource_journal_file_len },
 };
@@ -742,93 +747,104 @@ static const char *const vr_perms_627[] = { "search" };
 static const char *const vr_perms_628[] = { "open", "read", "getattr" };
 static const char *const vr_perms_629[] = { "search" };
 static const char *const vr_perms_630[] = { "search", "getattr" };
-static const char *const vr_perms_631[] = { "search", "getattr" };
-static const char *const vr_perms_632[] = { "search", "getattr" };
-static const char *const vr_perms_633[] = { "search", "getattr" };
-static const char *const vr_perms_634[] = { "read", "open", "getattr", "map", "lock" };
-static const char *const vr_perms_635[] = { "create", "bind", "read", "setopt", "getopt" };
-static const char *const vr_perms_636[] = { "search" };
-static const char *const vr_perms_637[] = { "open", "read", "getattr" };
-static const char *const vr_perms_638[] = { "open", "read", "getattr" };
-static const char *const vr_perms_639[] = { "open", "read", "write", "getattr", "ioctl" };
-static const char *const vr_perms_640[] = { "search", "getattr" };
-static const char *const vr_perms_641[] = { "search", "read", "open", "getattr" };
-static const char *const vr_perms_642[] = { "read", "open", "getattr" };
+static const char *const vr_perms_631[] = { "read", "open", "getattr" };
+static const char *const vr_perms_632[] = { "ioctl", "read", "getattr", "lock", "map", "open" };
+static const char *const vr_perms_633[] = { "open", "create", "write", "relabelfrom", "unlink", "getattr", "setattr", "read", "relabelto" };
+static const char *const vr_perms_634[] = { "open", "create", "write", "relabelfrom", "unlink", "getattr", "setattr", "read", "relabelto" };
+static const char *const vr_perms_635[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open" };
+static const char *const vr_perms_636[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open" };
+static const char *const vr_perms_637[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open" };
+static const char *const vr_perms_638[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open" };
+static const char *const vr_perms_639[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open" };
+static const char *const vr_perms_640[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open" };
+static const char *const vr_perms_641[] = { "ioctl", "read", "write", "create", "getattr", "setattr", "lock", "append", "map", "unlink", "rename", "open", "relabelto" };
+static const char *const vr_perms_642[] = { "search", "getattr" };
 static const char *const vr_perms_643[] = { "search", "getattr" };
-static const char *const vr_perms_644[] = { "getattr", "open", "read", "write", "lock" };
-static const char *const vr_perms_645[] = { "search", "getattr", "open", "read" };
-static const char *const vr_perms_646[] = { "getattr", "open", "read" };
-static const char *const vr_perms_647[] = { "search", "getattr", "open", "read" };
-static const char *const vr_perms_648[] = { "search", "getattr", "open", "read" };
-static const char *const vr_perms_649[] = { "getattr", "open", "read" };
-static const char *const vr_perms_650[] = { "getattr", "open", "read" };
-static const char *const vr_perms_651[] = { "getattr", "open", "read" };
-static const char *const vr_perms_652[] = { "getattr", "signal" };
-static const char *const vr_perms_653[] = { "getattr", "read" };
-static const char *const vr_perms_654[] = { "entrypoint", "read", "execute", "execute_no_trans", "open", "getattr", "map" };
-static const char *const vr_perms_655[] = { "transition", "noatsecure", "siginh", "rlimitinh" };
-static const char *const vr_perms_656[] = { "sigchld" };
-static const char *const vr_perms_657[] = { "sigchld" };
-static const char *const vr_perms_658[] = { "search" };
-static const char *const vr_perms_659[] = { "open", "read", "getattr" };
-static const char *const vr_perms_660[] = { "read" };
-static const char *const vr_perms_661[] = { "write" };
-static const char *const vr_perms_662[] = { "connectto" };
-static const char *const vr_perms_663[] = { "search", "read", "open", "getattr" };
-static const char *const vr_perms_664[] = { "read", "open", "getattr" };
-static const char *const vr_perms_665[] = { "read" };
-static const char *const vr_perms_666[] = { "open", "read", "search", "getattr" };
-static const char *const vr_perms_667[] = { "open", "read", "search", "getattr" };
-static const char *const vr_perms_668[] = { "open", "read", "search", "getattr" };
-static const char *const vr_perms_669[] = { "sys_ptrace" };
-static const char *const vr_perms_670[] = { "find" };
-static const char *const vr_perms_671[] = { "find" };
-static const char *const vr_perms_672[] = { "find" };
-static const char *const vr_perms_673[] = { "find" };
-static const char *const vr_perms_674[] = { "find" };
-static const char *const vr_perms_675[] = { "find" };
-static const char *const vr_perms_676[] = { "search", "read", "open", "write", "add_name", "remove_name", "getattr" };
-static const char *const vr_perms_677[] = { "read", "open", "getattr", "create", "write", "setattr", "rename", "unlink", "relabelfrom", "relabelto" };
-static const char *const vr_perms_678[] = { "search", "read", "open", "write", "remove_name", "getattr" };
-static const char *const vr_perms_679[] = { "search", "read", "open", "write", "remove_name", "getattr" };
-static const char *const vr_perms_680[] = { "read", "open", "getattr", "unlink" };
-static const char *const vr_perms_681[] = { "read", "open", "getattr", "unlink" };
-static const char *const vr_perms_682[] = { "search", "read", "open", "getattr" };
-static const char *const vr_perms_683[] = { "read", "open", "getattr" };
-static const char *const vr_perms_684[] = { "search", "read", "open", "write", "add_name", "remove_name", "getattr" };
-static const char *const vr_perms_685[] = { "read", "open", "getattr", "create", "write", "setattr", "rename", "unlink", "relabelfrom", "relabelto" };
+static const char *const vr_perms_644[] = { "search", "getattr" };
+static const char *const vr_perms_645[] = { "read", "open", "getattr", "map", "lock" };
+static const char *const vr_perms_646[] = { "create", "bind", "read", "setopt", "getopt" };
+static const char *const vr_perms_647[] = { "search" };
+static const char *const vr_perms_648[] = { "open", "read", "getattr" };
+static const char *const vr_perms_649[] = { "open", "read", "getattr" };
+static const char *const vr_perms_650[] = { "open", "read", "write", "getattr", "ioctl" };
+static const char *const vr_perms_651[] = { "search", "getattr" };
+static const char *const vr_perms_652[] = { "search", "read", "open", "getattr" };
+static const char *const vr_perms_653[] = { "read", "open", "getattr" };
+static const char *const vr_perms_654[] = { "search", "getattr" };
+static const char *const vr_perms_655[] = { "getattr", "open", "read", "write", "lock" };
+static const char *const vr_perms_656[] = { "search", "getattr", "open", "read" };
+static const char *const vr_perms_657[] = { "getattr", "open", "read" };
+static const char *const vr_perms_658[] = { "search", "getattr", "open", "read" };
+static const char *const vr_perms_659[] = { "search", "getattr", "open", "read" };
+static const char *const vr_perms_660[] = { "getattr", "open", "read" };
+static const char *const vr_perms_661[] = { "getattr", "open", "read" };
+static const char *const vr_perms_662[] = { "getattr", "open", "read" };
+static const char *const vr_perms_663[] = { "getattr", "signal" };
+static const char *const vr_perms_664[] = { "getattr", "read" };
+static const char *const vr_perms_665[] = { "entrypoint", "read", "execute", "execute_no_trans", "open", "getattr", "map" };
+static const char *const vr_perms_666[] = { "transition", "noatsecure", "siginh", "rlimitinh" };
+static const char *const vr_perms_667[] = { "sigchld" };
+static const char *const vr_perms_668[] = { "sigchld" };
+static const char *const vr_perms_669[] = { "search" };
+static const char *const vr_perms_670[] = { "open", "read", "getattr" };
+static const char *const vr_perms_671[] = { "read" };
+static const char *const vr_perms_672[] = { "write" };
+static const char *const vr_perms_673[] = { "connectto" };
+static const char *const vr_perms_674[] = { "search", "read", "open", "getattr" };
+static const char *const vr_perms_675[] = { "read", "open", "getattr" };
+static const char *const vr_perms_676[] = { "read" };
+static const char *const vr_perms_677[] = { "open", "read", "search", "getattr" };
+static const char *const vr_perms_678[] = { "open", "read", "search", "getattr" };
+static const char *const vr_perms_679[] = { "open", "read", "search", "getattr" };
+static const char *const vr_perms_680[] = { "sys_ptrace" };
+static const char *const vr_perms_681[] = { "find" };
+static const char *const vr_perms_682[] = { "find" };
+static const char *const vr_perms_683[] = { "find" };
+static const char *const vr_perms_684[] = { "find" };
+static const char *const vr_perms_685[] = { "find" };
 static const char *const vr_perms_686[] = { "find" };
-static const char *const vr_perms_687[] = { "find" };
-static const char *const vr_perms_688[] = { "find" };
-static const char *const vr_perms_689[] = { "find" };
-static const char *const vr_perms_690[] = { "find" };
-static const char *const vr_perms_691[] = { "find" };
-static const char *const vr_perms_692[] = { "find" };
-static const char *const vr_perms_693[] = { "read", "open", "getattr", "map" };
-static const char *const vr_perms_694[] = { "read", "open", "getattr", "map" };
-static const char *const vr_perms_695[] = { "read", "open", "getattr", "map" };
-static const char *const vr_perms_696[] = { "create", "setattr" };
-static const char *const vr_perms_697[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
-static const char *const vr_perms_698[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
-static const char *const vr_perms_699[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
-static const char *const vr_perms_700[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
-static const char *const vr_perms_701[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
-static const char *const vr_perms_702[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
-static const char *const vr_perms_703[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
-static const char *const vr_perms_704[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
-static const char *const vr_perms_705[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
-static const char *const vr_perms_706[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
-static const char *const vr_perms_707[] = { "map" };
-static const char *const vr_perms_708[] = { "map" };
-static const char *const vr_perms_709[] = { "map" };
-static const char *const vr_perms_710[] = { "map" };
-static const char *const vr_perms_711[] = { "create", "setattr" };
-static const char *const vr_perms_712[] = { "rmdir" };
-static const char *const vr_perms_713[] = { "rmdir" };
-static const char *const vr_perms_714[] = { "search", "read", "open", "getattr", "relabelfrom", "relabelto" };
-static const char *const vr_perms_715[] = { "search", "read", "open", "getattr", "relabelfrom", "relabelto" };
-static const char *const vr_perms_716[] = { "read", "open", "getattr", "relabelfrom", "relabelto" };
-static const char *const vr_perms_717[] = { "read", "open", "getattr", "relabelfrom", "relabelto" };
+static const char *const vr_perms_687[] = { "search", "read", "open", "write", "add_name", "remove_name", "getattr" };
+static const char *const vr_perms_688[] = { "read", "open", "getattr", "create", "write", "setattr", "rename", "unlink", "relabelfrom", "relabelto" };
+static const char *const vr_perms_689[] = { "search", "read", "open", "write", "remove_name", "getattr" };
+static const char *const vr_perms_690[] = { "search", "read", "open", "write", "remove_name", "getattr" };
+static const char *const vr_perms_691[] = { "read", "open", "getattr", "unlink" };
+static const char *const vr_perms_692[] = { "read", "open", "getattr", "unlink" };
+static const char *const vr_perms_693[] = { "search", "read", "open", "getattr" };
+static const char *const vr_perms_694[] = { "read", "open", "getattr" };
+static const char *const vr_perms_695[] = { "search", "read", "open", "write", "add_name", "remove_name", "getattr" };
+static const char *const vr_perms_696[] = { "read", "open", "getattr", "create", "write", "setattr", "rename", "unlink", "relabelfrom", "relabelto" };
+static const char *const vr_perms_697[] = { "find" };
+static const char *const vr_perms_698[] = { "find" };
+static const char *const vr_perms_699[] = { "find" };
+static const char *const vr_perms_700[] = { "find" };
+static const char *const vr_perms_701[] = { "find" };
+static const char *const vr_perms_702[] = { "find" };
+static const char *const vr_perms_703[] = { "find" };
+static const char *const vr_perms_704[] = { "read", "open", "getattr", "map" };
+static const char *const vr_perms_705[] = { "read", "open", "getattr", "map" };
+static const char *const vr_perms_706[] = { "read", "open", "getattr", "map" };
+static const char *const vr_perms_707[] = { "create", "setattr" };
+static const char *const vr_perms_708[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
+static const char *const vr_perms_709[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
+static const char *const vr_perms_710[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
+static const char *const vr_perms_711[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
+static const char *const vr_perms_712[] = { "search", "read", "open", "getattr", "write", "add_name", "remove_name", "lock" };
+static const char *const vr_perms_713[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
+static const char *const vr_perms_714[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
+static const char *const vr_perms_715[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
+static const char *const vr_perms_716[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
+static const char *const vr_perms_717[] = { "create", "read", "write", "open", "getattr", "setattr", "rename", "unlink" };
+static const char *const vr_perms_718[] = { "map" };
+static const char *const vr_perms_719[] = { "map" };
+static const char *const vr_perms_720[] = { "map" };
+static const char *const vr_perms_721[] = { "map" };
+static const char *const vr_perms_722[] = { "create", "setattr" };
+static const char *const vr_perms_723[] = { "rmdir" };
+static const char *const vr_perms_724[] = { "rmdir" };
+static const char *const vr_perms_725[] = { "search", "read", "open", "getattr", "relabelfrom", "relabelto" };
+static const char *const vr_perms_726[] = { "search", "read", "open", "getattr", "relabelfrom", "relabelto" };
+static const char *const vr_perms_727[] = { "read", "open", "getattr", "relabelfrom", "relabelto" };
+static const char *const vr_perms_728[] = { "read", "open", "getattr", "relabelfrom", "relabelto" };
 
 static const vr_allow vr_allows[] = {
     { "voboost", "self", "process", vr_perms_0, 1 },
@@ -1462,93 +1478,104 @@ static const vr_allow vr_allows[] = {
     { "voboost", "servicemanager", "file", vr_perms_628, 3 },
     { "voboost", "tmpfs", "dir", vr_perms_629, 1 },
     { "voboost", "qg_data_file", "dir", vr_perms_630, 2 },
-    { "voboost", "system_app_data_file", "dir", vr_perms_631, 2 },
-    { "voboost", "can_early_token_dir", "dir", vr_perms_632, 2 },
-    { "voboost", "can_early_data_file", "dir", vr_perms_633, 2 },
-    { "voboost", "can_early_data_file", "file", vr_perms_634, 5 },
-    { "voboost", "self", "netlink_crypto_socket", vr_perms_635, 5 },
-    { "voboost", "block_device", "dir", vr_perms_636, 1 },
-    { "voboost", "vdh_device", "blk_file", vr_perms_637, 3 },
-    { "voboost_install", "vdh_device", "blk_file", vr_perms_638, 3 },
-    { "voboost", "can_device", "chr_file", vr_perms_639, 5 },
-    { "voboost_install", "system_data_file", "dir", vr_perms_640, 2 },
-    { "voboost", "apk_data_file", "dir", vr_perms_641, 4 },
-    { "voboost", "apk_data_file", "file", vr_perms_642, 3 },
-    { "su", "voboost_data_file", "dir", vr_perms_643, 2 },
-    { "su", "voboost_operation_file", "file", vr_perms_644, 5 },
-    { "su", "voboost_recovery_file", "dir", vr_perms_645, 4 },
-    { "su", "voboost_recovery_file", "file", vr_perms_646, 3 },
-    { "su", "voboost_install_staging_file", "dir", vr_perms_647, 4 },
-    { "su", "voboost_uninstall_data_file", "dir", vr_perms_648, 4 },
-    { "su", "voboost_uninstall_data_file", "file", vr_perms_649, 3 },
-    { "su", "voboost_install_exec", "file", vr_perms_650, 3 },
-    { "su", "voboost_selinux_exec", "file", vr_perms_651, 3 },
-    { "su", "voboost", "process", vr_perms_652, 2 },
-    { "su", "voboost_exec", "lnk_file", vr_perms_653, 2 },
-    { "su", "voboost_exec", "file", vr_perms_654, 7 },
-    { "su", "voboost", "process", vr_perms_655, 4 },
-    { "voboost", "su", "process", vr_perms_656, 1 },
-    { "init", "su", "process", vr_perms_657, 1 },
-    { "voboost", "su", "dir", vr_perms_658, 1 },
-    { "voboost", "su", "file", vr_perms_659, 3 },
-    { "voboost", "su", "lnk_file", vr_perms_660, 1 },
-    { "su", "voboost_data_file", "sock_file", vr_perms_661, 1 },
-    { "su", "voboost", "unix_stream_socket", vr_perms_662, 1 },
-    { "voboost_uninstall", "domain", "dir", vr_perms_663, 4 },
-    { "voboost_uninstall", "domain", "file", vr_perms_664, 3 },
-    { "voboost_uninstall", "domain", "lnk_file", vr_perms_665, 1 },
-    { "voboost_uninstall", "rootfs", "dir", vr_perms_666, 4 },
-    { "voboost_uninstall", "proc", "dir", vr_perms_667, 4 },
-    { "voboost_uninstall", "system_data_root_file", "dir", vr_perms_668, 4 },
-    { "voboost_uninstall", "self", "capability", vr_perms_669, 1 },
-    { "voboost", "activity_service", "service_manager", vr_perms_670, 1 },
-    { "voboost", "jobscheduler_service", "service_manager", vr_perms_671, 1 },
-    { "voboost", "user_service", "service_manager", vr_perms_672, 1 },
-    { "init", "activity_service", "service_manager", vr_perms_673, 1 },
-    { "init", "jobscheduler_service", "service_manager", vr_perms_674, 1 },
-    { "init", "user_service", "service_manager", vr_perms_675, 1 },
-    { "voboost_install", "vendor_overlay_file", "dir", vr_perms_676, 7 },
-    { "voboost_install", "voboost_resource_overlay_file", "file", vr_perms_677, 10 },
-    { "voboost_restore", "vendor_overlay_file", "dir", vr_perms_678, 6 },
-    { "voboost_uninstall", "vendor_overlay_file", "dir", vr_perms_679, 6 },
-    { "voboost_restore", "voboost_resource_overlay_file", "file", vr_perms_680, 4 },
-    { "voboost_uninstall", "voboost_resource_overlay_file", "file", vr_perms_681, 4 },
-    { "voboost", "vendor_overlay_file", "dir", vr_perms_682, 4 },
-    { "voboost", "voboost_resource_overlay_file", "file", vr_perms_683, 3 },
-    { "init", "vendor_overlay_file", "dir", vr_perms_684, 7 },
-    { "init", "voboost_resource_overlay_file", "file", vr_perms_685, 10 },
-    { "voboost", "overlay_service", "service_manager", vr_perms_686, 1 },
-    { "voboost_restore", "overlay_service", "service_manager", vr_perms_687, 1 },
-    { "voboost_uninstall", "overlay_service", "service_manager", vr_perms_688, 1 },
-    { "voboost_restore", "activity_service", "service_manager", vr_perms_689, 1 },
-    { "voboost_uninstall", "activity_service", "service_manager", vr_perms_690, 1 },
-    { "voboost_restore", "settings_service", "service_manager", vr_perms_691, 1 },
-    { "init", "overlay_service", "service_manager", vr_perms_692, 1 },
-    { "system_server", "voboost_resource_overlay_file", "file", vr_perms_693, 4 },
-    { "appdomain", "voboost_resource_overlay_file", "file", vr_perms_694, 4 },
-    { "idmap", "voboost_resource_overlay_file", "file", vr_perms_695, 4 },
-    { "voboost_install", "voboost_resource_journal_file", "dir", vr_perms_696, 2 },
-    { "init", "voboost_resource_journal_file", "dir", vr_perms_697, 8 },
-    { "voboost_install", "voboost_resource_journal_file", "dir", vr_perms_698, 8 },
-    { "voboost", "voboost_resource_journal_file", "dir", vr_perms_699, 8 },
-    { "voboost_restore", "voboost_resource_journal_file", "dir", vr_perms_700, 8 },
-    { "voboost_uninstall", "voboost_resource_journal_file", "dir", vr_perms_701, 8 },
-    { "init", "voboost_resource_journal_file", "file", vr_perms_702, 8 },
-    { "voboost_install", "voboost_resource_journal_file", "file", vr_perms_703, 8 },
-    { "voboost", "voboost_resource_journal_file", "file", vr_perms_704, 8 },
-    { "voboost_restore", "voboost_resource_journal_file", "file", vr_perms_705, 8 },
-    { "voboost_uninstall", "voboost_resource_journal_file", "file", vr_perms_706, 8 },
-    { "init", "voboost_resource_journal_file", "file", vr_perms_707, 1 },
-    { "voboost", "voboost_resource_journal_file", "file", vr_perms_708, 1 },
-    { "voboost_restore", "voboost_resource_journal_file", "file", vr_perms_709, 1 },
-    { "voboost_uninstall", "voboost_resource_journal_file", "file", vr_perms_710, 1 },
-    { "init", "voboost_resource_journal_file", "dir", vr_perms_711, 2 },
-    { "init", "voboost_resource_journal_file", "dir", vr_perms_712, 1 },
-    { "voboost_uninstall", "voboost_resource_journal_file", "dir", vr_perms_713, 1 },
-    { "init", "voboost_resource_journal_file", "dir", vr_perms_714, 6 },
-    { "voboost_relabel", "voboost_resource_journal_file", "dir", vr_perms_715, 6 },
-    { "init", "voboost_resource_journal_file", "file", vr_perms_716, 5 },
-    { "voboost_relabel", "voboost_resource_journal_file", "file", vr_perms_717, 5 },
+    { "voboost", "voboost_account_info_file", "file", vr_perms_631, 3 },
+    { "mediaextractor", "voboost_account_info_file", "file", vr_perms_632, 6 },
+    { "init", "voboost_account_info_file", "file", vr_perms_633, 9 },
+    { "vendor_init", "voboost_account_info_file", "file", vr_perms_634, 9 },
+    { "crash_dump", "voboost_account_info_file", "file", vr_perms_635, 12 },
+    { "mediaserver", "voboost_account_info_file", "file", vr_perms_636, 12 },
+    { "platform_app", "voboost_account_info_file", "file", vr_perms_637, 12 },
+    { "qg_service", "voboost_account_info_file", "file", vr_perms_638, 12 },
+    { "shell", "voboost_account_info_file", "file", vr_perms_639, 12 },
+    { "system_app", "voboost_account_info_file", "file", vr_perms_640, 12 },
+    { "su", "voboost_account_info_file", "file", vr_perms_641, 13 },
+    { "voboost", "system_app_data_file", "dir", vr_perms_642, 2 },
+    { "voboost", "can_early_token_dir", "dir", vr_perms_643, 2 },
+    { "voboost", "can_early_data_file", "dir", vr_perms_644, 2 },
+    { "voboost", "can_early_data_file", "file", vr_perms_645, 5 },
+    { "voboost", "self", "netlink_crypto_socket", vr_perms_646, 5 },
+    { "voboost", "block_device", "dir", vr_perms_647, 1 },
+    { "voboost", "vdh_device", "blk_file", vr_perms_648, 3 },
+    { "voboost_install", "vdh_device", "blk_file", vr_perms_649, 3 },
+    { "voboost", "can_device", "chr_file", vr_perms_650, 5 },
+    { "voboost_install", "system_data_file", "dir", vr_perms_651, 2 },
+    { "voboost", "apk_data_file", "dir", vr_perms_652, 4 },
+    { "voboost", "apk_data_file", "file", vr_perms_653, 3 },
+    { "su", "voboost_data_file", "dir", vr_perms_654, 2 },
+    { "su", "voboost_operation_file", "file", vr_perms_655, 5 },
+    { "su", "voboost_recovery_file", "dir", vr_perms_656, 4 },
+    { "su", "voboost_recovery_file", "file", vr_perms_657, 3 },
+    { "su", "voboost_install_staging_file", "dir", vr_perms_658, 4 },
+    { "su", "voboost_uninstall_data_file", "dir", vr_perms_659, 4 },
+    { "su", "voboost_uninstall_data_file", "file", vr_perms_660, 3 },
+    { "su", "voboost_install_exec", "file", vr_perms_661, 3 },
+    { "su", "voboost_selinux_exec", "file", vr_perms_662, 3 },
+    { "su", "voboost", "process", vr_perms_663, 2 },
+    { "su", "voboost_exec", "lnk_file", vr_perms_664, 2 },
+    { "su", "voboost_exec", "file", vr_perms_665, 7 },
+    { "su", "voboost", "process", vr_perms_666, 4 },
+    { "voboost", "su", "process", vr_perms_667, 1 },
+    { "init", "su", "process", vr_perms_668, 1 },
+    { "voboost", "su", "dir", vr_perms_669, 1 },
+    { "voboost", "su", "file", vr_perms_670, 3 },
+    { "voboost", "su", "lnk_file", vr_perms_671, 1 },
+    { "su", "voboost_data_file", "sock_file", vr_perms_672, 1 },
+    { "su", "voboost", "unix_stream_socket", vr_perms_673, 1 },
+    { "voboost_uninstall", "domain", "dir", vr_perms_674, 4 },
+    { "voboost_uninstall", "domain", "file", vr_perms_675, 3 },
+    { "voboost_uninstall", "domain", "lnk_file", vr_perms_676, 1 },
+    { "voboost_uninstall", "rootfs", "dir", vr_perms_677, 4 },
+    { "voboost_uninstall", "proc", "dir", vr_perms_678, 4 },
+    { "voboost_uninstall", "system_data_root_file", "dir", vr_perms_679, 4 },
+    { "voboost_uninstall", "self", "capability", vr_perms_680, 1 },
+    { "voboost", "activity_service", "service_manager", vr_perms_681, 1 },
+    { "voboost", "jobscheduler_service", "service_manager", vr_perms_682, 1 },
+    { "voboost", "user_service", "service_manager", vr_perms_683, 1 },
+    { "init", "activity_service", "service_manager", vr_perms_684, 1 },
+    { "init", "jobscheduler_service", "service_manager", vr_perms_685, 1 },
+    { "init", "user_service", "service_manager", vr_perms_686, 1 },
+    { "voboost_install", "vendor_overlay_file", "dir", vr_perms_687, 7 },
+    { "voboost_install", "voboost_resource_overlay_file", "file", vr_perms_688, 10 },
+    { "voboost_restore", "vendor_overlay_file", "dir", vr_perms_689, 6 },
+    { "voboost_uninstall", "vendor_overlay_file", "dir", vr_perms_690, 6 },
+    { "voboost_restore", "voboost_resource_overlay_file", "file", vr_perms_691, 4 },
+    { "voboost_uninstall", "voboost_resource_overlay_file", "file", vr_perms_692, 4 },
+    { "voboost", "vendor_overlay_file", "dir", vr_perms_693, 4 },
+    { "voboost", "voboost_resource_overlay_file", "file", vr_perms_694, 3 },
+    { "init", "vendor_overlay_file", "dir", vr_perms_695, 7 },
+    { "init", "voboost_resource_overlay_file", "file", vr_perms_696, 10 },
+    { "voboost", "overlay_service", "service_manager", vr_perms_697, 1 },
+    { "voboost_restore", "overlay_service", "service_manager", vr_perms_698, 1 },
+    { "voboost_uninstall", "overlay_service", "service_manager", vr_perms_699, 1 },
+    { "voboost_restore", "activity_service", "service_manager", vr_perms_700, 1 },
+    { "voboost_uninstall", "activity_service", "service_manager", vr_perms_701, 1 },
+    { "voboost_restore", "settings_service", "service_manager", vr_perms_702, 1 },
+    { "init", "overlay_service", "service_manager", vr_perms_703, 1 },
+    { "system_server", "voboost_resource_overlay_file", "file", vr_perms_704, 4 },
+    { "appdomain", "voboost_resource_overlay_file", "file", vr_perms_705, 4 },
+    { "idmap", "voboost_resource_overlay_file", "file", vr_perms_706, 4 },
+    { "voboost_install", "voboost_resource_journal_file", "dir", vr_perms_707, 2 },
+    { "init", "voboost_resource_journal_file", "dir", vr_perms_708, 8 },
+    { "voboost_install", "voboost_resource_journal_file", "dir", vr_perms_709, 8 },
+    { "voboost", "voboost_resource_journal_file", "dir", vr_perms_710, 8 },
+    { "voboost_restore", "voboost_resource_journal_file", "dir", vr_perms_711, 8 },
+    { "voboost_uninstall", "voboost_resource_journal_file", "dir", vr_perms_712, 8 },
+    { "init", "voboost_resource_journal_file", "file", vr_perms_713, 8 },
+    { "voboost_install", "voboost_resource_journal_file", "file", vr_perms_714, 8 },
+    { "voboost", "voboost_resource_journal_file", "file", vr_perms_715, 8 },
+    { "voboost_restore", "voboost_resource_journal_file", "file", vr_perms_716, 8 },
+    { "voboost_uninstall", "voboost_resource_journal_file", "file", vr_perms_717, 8 },
+    { "init", "voboost_resource_journal_file", "file", vr_perms_718, 1 },
+    { "voboost", "voboost_resource_journal_file", "file", vr_perms_719, 1 },
+    { "voboost_restore", "voboost_resource_journal_file", "file", vr_perms_720, 1 },
+    { "voboost_uninstall", "voboost_resource_journal_file", "file", vr_perms_721, 1 },
+    { "init", "voboost_resource_journal_file", "dir", vr_perms_722, 2 },
+    { "init", "voboost_resource_journal_file", "dir", vr_perms_723, 1 },
+    { "voboost_uninstall", "voboost_resource_journal_file", "dir", vr_perms_724, 1 },
+    { "init", "voboost_resource_journal_file", "dir", vr_perms_725, 6 },
+    { "voboost_relabel", "voboost_resource_journal_file", "dir", vr_perms_726, 6 },
+    { "init", "voboost_resource_journal_file", "file", vr_perms_727, 5 },
+    { "voboost_relabel", "voboost_resource_journal_file", "file", vr_perms_728, 5 },
 };
 
 static const vr_transition vr_transitions[] = {
@@ -1624,4 +1651,8 @@ static const unsigned short vr_ioctl_commands_0[] = { 0x0001 };
 
 static const vr_ioctl_allow vr_ioctl_allows[] = {
     { "voboost", "can_device", "chr_file", vr_ioctl_commands_0, 1 },
+};
+
+static const vr_genfscon vr_genfscons[] = {
+    { "private", "/configs/token/accountInfo", "voboost_account_info_file" },
 };

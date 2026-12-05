@@ -7,7 +7,9 @@
  *   - allow rules via avtab_insert (AVTAB_ALLOWED);
  *   - process transition init -> voboost_exec -> voboost via avtab
  *     (AVTAB_TRANSITION);
- *   - the filename transition for "generations" via the filename_trans list.
+ *   - the filename transition for "generations" via the filename_trans list;
+ *   - genfs labels for single OEM paths via the genfs ocontext list, kept
+ *     longest path first (the kernel takes the first prefix match).
  *
  * Non-voboost symbols that do not exist in the firmware policy are skipped
  * (expected across Android versions); voboost symbols are created by
@@ -464,6 +466,84 @@ static int patch_constraint_exprs(policydb_t *pdb, const char *attr_name,
     return 0;
 }
 
+/* --- genfs labels ------------------------------------------------------ */
+
+/* Insert one genfscon for a path that the firmware labels through a shorter
+ * prefix. The new entry copies user, role and MLS range from the entry that
+ * labels the path today (the first prefix match of this longest-path-first
+ * list) and replaces only the type, so the label stays consistent with the
+ * surrounding tree. The entry is inserted in sorted order: libsepol genfs_read
+ * and the kernel security_genfs_sid both take the first prefix match of the
+ * list kept in this order, so the longer path wins over the firmware's "/".
+ * An absent filesystem type, or a path the firmware already labels exactly,
+ * is firmware-optional and skipped like other OEM symbols. */
+static int insert_genfscon(policydb_t *pdb, const vr_genfscon *label)
+{
+    uint32_t tval = type_value(pdb, label->type);
+    genfs_t *genfs;
+    int cmp = 1;
+    for (genfs = pdb->genfs; genfs; genfs = genfs->next) {
+        cmp = strcmp(label->fstype, genfs->fstype);
+        if (cmp <= 0) {
+            break;
+        }
+    }
+    if (!tval) {
+        klog("genfscon type %s missing", label->type);
+        return -1;
+    }
+    if (cmp) {
+        klog("genfs fs %s missing; genfscon %s skipped", label->fstype, label->path);
+        return 0;
+    }
+
+    ocontext_t *prefix = NULL;
+    for (ocontext_t *c = genfs->head; c; c = c->next) {
+        if (strncmp(c->u.name, label->path, strlen(c->u.name)) != 0) {
+            continue;
+        }
+        if (!strcmp(c->u.name, label->path)) {
+            klog("genfs %s already labelled by firmware; skipped", label->path);
+            return 0;
+        }
+        prefix = c;
+        break;
+    }
+    if (!prefix) {
+        klog("genfs %s has no entry covering %s; skipped", label->fstype, label->path);
+        return 0;
+    }
+
+    ocontext_t *entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+        return -1;
+    }
+    entry->u.name = strdup(label->path);
+    if (!entry->u.name || context_cpy(&entry->context[0], &prefix->context[0]) != 0) {
+        free(entry->u.name);
+        free(entry);
+        return -1;
+    }
+    /* Any class, like the stock entry: a non-regular inode at this path would
+     * carry the type without a single class permission for it. */
+    entry->v.sclass = 0;
+    entry->context[0].type = tval;
+
+    ocontext_t *previous = NULL, *c;
+    for (c = genfs->head; c; previous = c, c = c->next) {
+        if (strlen(entry->u.name) > strlen(c->u.name)) {
+            break;
+        }
+    }
+    entry->next = c;
+    if (previous) {
+        previous->next = entry;
+    } else {
+        genfs->head = entry;
+    }
+    return 0;
+}
+
 /* --- public API -------------------------------------------------------- */
 
 int voboost_policy_applied(policydb_t *pdb)
@@ -722,6 +802,13 @@ int voboost_policy_inject(policydb_t *pdb)
         }
     }
 
+    for (unsigned i = 0; i < VR_GENFSCONS_COUNT; i++) {
+        if (insert_genfscon(pdb, &vr_genfscons[i]) != 0) {
+            klog("genfscon insert failed for %s", vr_genfscons[i].path);
+            return -1;
+        }
+    }
+
     /* MLS constraint bitmaps carry compile-time-expanded attribute member
      * lists; extend them for our attribute memberships (see
      * patch_constraint_exprs). Types sharing an attribute are patched in a
@@ -733,6 +820,10 @@ int voboost_policy_inject(policydb_t *pdb)
     {
         uint32_t subj_vals[8], subj_n = 0;
         uint32_t gval = type_value(pdb, "voboost_generation_file");
+        /* The OEM account file keeps the stock label's mlstrustedobject
+         * membership so categorized OEM writers still pass the MLS file
+         * constraints, exactly as on qg_data_file. */
+        uint32_t account = type_value(pdb, "voboost_account_info_file");
         const char *subject_types[] = {
             "voboost", "voboost_install", "voboost_restore",
             "voboost_relabel", "voboost_uninstall", "voboost_ota_socket", "su"
@@ -748,11 +839,17 @@ int voboost_policy_inject(policydb_t *pdb)
                                              subj_n) != 0) {
             return -1;
         }
+        uint32_t obj_vals[2], obj_n = 0;
         if (gval) {
-            uint32_t obj_vals[1] = { gval };
-            if (patch_constraint_exprs(pdb, "mlstrustedobject", &obj_baseline, obj_vals, 1) != 0) {
-                return -1;
-            }
+            obj_vals[obj_n++] = gval;
+        }
+        if (account) {
+            obj_vals[obj_n++] = account;
+        }
+        if (obj_n &&
+            patch_constraint_exprs(pdb, "mlstrustedobject", &obj_baseline, obj_vals,
+                                   obj_n) != 0) {
+            return -1;
         }
         if (have_subj) {
             ebitmap_destroy(&subj_baseline);

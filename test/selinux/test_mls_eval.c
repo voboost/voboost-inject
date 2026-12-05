@@ -187,6 +187,17 @@ int main(int argc, char **argv) {
         {"voboost","voboost_incoming_file","file","rename","voboost:s0 -> incoming file cats {rename} (activate)",NULL,0,appcats,4,1},
         {"voboost","voboost_incoming_file","file","unlink","voboost:s0 -> incoming file cats {unlink} (cleanup)",NULL,0,appcats,4,1},
         {"voboost","voboost_incoming_file","file","setattr","voboost:s0 -> incoming file cats {setattr} (activate)",NULL,0,appcats,4,1},
+        // The OEM account file keeps the stock label's mlstrustedobject
+        // membership: a categorized subject passes the MLS file constraint on
+        // it exactly as on qg_data_file. Who may really write is narrowed by
+        // TE (test_real_policy), while an untrusted object label stays denied.
+        {"platform_app","qg_data_file","file","write","platform_app appcats -> stock volume {write}",appcats,4,NULL,0,1},
+        {"platform_app","voboost_account_info_file","file","write","platform_app appcats -> account file {write}",appcats,4,NULL,0,1},
+        {"platform_app","voboost_account_info_file","file","setattr","platform_app appcats -> account file {setattr}",appcats,4,NULL,0,1},
+        {"untrusted_app","qg_data_file","file","write","untrusted appcats -> stock volume {write} (MLS alone)",appcats,4,NULL,0,1},
+        {"untrusted_app","voboost_account_info_file","file","write","untrusted appcats -> account file {write} (MLS alone)",appcats,4,NULL,0,1},
+        {"untrusted_app","voboost_uninstall_result_file","file","write","untrusted appcats -> untrusted result file {write} (control)",appcats,4,NULL,0,0},
+        {"voboost","voboost_account_info_file","file","read","voboost:s0 -> account file s0 {read}",NULL,0,NULL,0,1},
     };
     fails += run_cases(p, inj, sizeof(inj)/sizeof(inj[0]), "injected");
     if (fails) { fprintf(stderr,"test_mls_eval: %d FAILURES\n", fails); return 1; }

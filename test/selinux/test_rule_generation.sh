@@ -32,6 +32,18 @@ for (const expression of ["*", "0x0001-0x0002", "0x10000", "0x0001 0x0002-0x0003
   assert.throws(() => generate(`type voboost; allowxperm voboost can_device:chr_file ioctl { ${expression} };`), /unsupported/);
 }
 assert.throws(() => generate("type voboost; allowxperm voboost can_device:chr_file nlmsg { 0x0001 };"), /unsupported/);
+// genfscon: one firmware path labelled with a declared local type, nothing else.
+const genfs = generate("type voboost_account_info_file; genfscon private /configs/token/accountInfo u:object_r:voboost_account_info_file:s0;");
+assert.match(genfs, /#define VR_GENFSCONS_COUNT 1/);
+assert.match(genfs, /\{ "private", "\/configs\/token\/accountInfo", "voboost_account_info_file" \}/);
+assert.match(generate("type voboost;"), /#define VR_GENFSCONS_COUNT 0/);
+for (const statement of [
+  "genfscon private /configs/token/accountInfo u:object_r:voboost_missing:s0;",
+  "type voboost_x; genfscon private /configs/token/accountInfo u:object_r:qg_data_file:s0;",
+  "type voboost_x; genfscon private /configs/token/accountInfo u:object_r:voboost_x:s0:c0;",
+  "type voboost_x; genfscon private configs/token u:object_r:voboost_x:s0;",
+  "type voboost_x; genfscon private /configs/token/accountInfo voboost_x;",
+]) assert.throws(() => generate(statement), /genfscon|unsupported/, statement);
 
 const rules = readFileSync("selinux/rules.gen.h", "utf8");
 for (const [domain, label] of [
