@@ -24,7 +24,6 @@ const UNINSTALL_CHILD: &str = "uninstall";
 const RECOVERY_CHILD: &str = "recovery";
 const MARKER_FILE: &str = "uninstall_do.json";
 const STATUS_FILE: &str = "status.json";
-const OPERATION_STATUS_FILE: &str = "operation.json";
 const DESKTOP_REQUEST_FILE: &str = "desktop-uninstall-request";
 const DESKTOP_RESULT_FILE: &str = "desktop-uninstall-result.json";
 const DESKTOP_AUTHORITY_FILE: &str = "desktop-uninstall-authority.json";
@@ -41,7 +40,8 @@ const INIT_CONTROL_PROPERTY: &str = "ctl.start";
 const INIT_SERVICE: &str = "voboost-uninstall";
 const MAX_INVENTORY_BYTES: usize = 64 * 1024;
 const MAX_INSTALLED_POLICY_BYTES: usize = 64 * 1024 * 1024;
-use crate::selinux_backend::{DATA_CONTEXT, PROTECTED_CONTEXT, RESULT_CONTEXT};
+use crate::selinux_backend::{PROTECTED_CONTEXT, RESULT_CONTEXT};
+use voboost_shared::uninstall_label_contract::RECOVERY_TREE_CONTEXT;
 
 fn desktop_request_directory() -> String {
     voboost_contract::uninstall_request::DESKTOP_REQUEST_PATH
@@ -496,7 +496,7 @@ fn prepared_authority() -> Result<CommittedInventoryProof, String> {
         open_recovery_transaction_existing(Path::new(config::ROOT_ZONE), &proof.transaction_id)
             .map_err(|error| format!("open uninstall recovery authority: {error}"))?;
     let marker = recovery
-        .read_trusted_snapshot(MARKER_FILE, MARKER_BYTES.len(), 0o600, DATA_CONTEXT)
+        .read_trusted_snapshot(MARKER_FILE, MARKER_BYTES.len(), 0o600, RECOVERY_TREE_CONTEXT)
         .map_err(|error| format!("read prepared marker: {error}"))?;
     if marker.bytes != MARKER_BYTES {
         return Err("prepared marker bytes differ from the exact contract".to_string());
@@ -1012,23 +1012,20 @@ pub(crate) fn publish_prepared(
             &inventory.transaction_id,
         )
         .map_err(|error| format!("open uninstall recovery transaction: {error}"))?;
-        write_fixed_labeled(
-            &recovery,
-            "uninstall-journal.json",
-            INITIAL_JOURNAL_BYTES,
-            DATA_CONTEXT,
-        )
-        .map_err(|error| format!("publish initial uninstall WAL: {error}"))?;
+        // Both records inherit the recovery directory's label. The early
+        // relabel walk applies this same label after every reboot.
+        write_fixed(&recovery, "uninstall-journal.json", INITIAL_JOURNAL_BYTES)
+            .map_err(|error| format!("publish initial uninstall WAL: {error}"))?;
         let lease = acquire_uninstall_operation(&inventory.transaction_id)?;
         lease.verify_owner()?;
         // Validate both identities under the acquired global operation lock,
         // before publishing the irreversible preparation marker.
         inventory.revalidate()?;
         let _ = validate_desktop_authority(inventory)?;
-        write_fixed_labeled(&recovery, MARKER_FILE, MARKER_BYTES, DATA_CONTEXT)
+        write_fixed(&recovery, MARKER_FILE, MARKER_BYTES)
             .map_err(|error| format!("publish marker: {error}"))?;
         let marker = recovery
-            .read_trusted_snapshot(MARKER_FILE, MARKER_BYTES.len(), 0o600, DATA_CONTEXT)
+            .read_trusted_snapshot(MARKER_FILE, MARKER_BYTES.len(), 0o600, RECOVERY_TREE_CONTEXT)
             .map_err(|error| format!("re-read published marker: {error}"))?;
         inventory.revalidate()?;
         if marker.bytes != MARKER_BYTES {
@@ -1148,18 +1145,15 @@ pub fn record_failure(reason: &str) {
 }
 
 pub(crate) fn record_cluster_progress(state: &str, reason: &str) {
-    record_status(state, reason);
+    let message = format!("{state}: {reason}");
+    if state == "cluster-failed" {
+        log::err("uninstall-cluster", &message);
+    } else {
+        log::info("uninstall-cluster", &message);
+    }
 }
 
 fn record_status(state: &str, reason: &str) {
-    let bounded = reason.chars().take(256).collect::<String>();
-    let mut bytes = serde_json::to_vec(&serde_json::json!({
-        "schemaVersion": 1,
-        "state": state,
-        "reason": bounded,
-    }))
-    .unwrap_or_else(|_| b"{\"schemaVersion\":1,\"state\":\"prepare-failed\"}".to_vec());
-    bytes.push(b'\n');
     let result = (|| {
         let proof = CommittedInventoryProof::load()?;
         let dir = open_or_create_recovery_transaction(
@@ -1167,43 +1161,26 @@ fn record_status(state: &str, reason: &str) {
             &proof.transaction_id,
         )
         .map_err(|error| format!("open uninstall recovery status: {error}"))?;
-        write_fixed(&dir, STATUS_FILE, &bytes)
-            .map_err(|error| format!("write uninstall recovery status: {error}"))?;
-        // Cluster transport reports progress before Android admission creates its WAL.
-        // Keep that progress durable without claiming an Android operation lease.
-        if !dir
-            .entry_exists("uninstall-journal.json")
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(());
-        }
-        let journal = dir
-            .read_trusted("uninstall-journal.json", 4096, 0o600)
-            .map_err(|error| format!("read uninstall WAL for status: {error}"))?;
-        let journal_sha256 = format!("{:x}", Sha256::digest(&journal));
-        let operation_status = OperationDescriptor {
-            schema_version: 1,
-            operation: Operation::Uninstall,
-            transaction_id: proof.transaction_id.clone(),
-            journal: format!("recovery/{}/uninstall-journal.json", proof.transaction_id),
-            phase: "uninstall-prepare".to_string(),
-            outcome: "running".to_string(),
-            reboot_count: 0,
-            boot_id: voboost_contract::operation::current_boot_id()?,
-            status_sequence: 1,
-            journal_sha256,
-            error: None,
-            installed_apk: None,
-        }
-        .canonical_bytes()?;
-        let root = Directory::open(Path::new(config::ROOT_ZONE))
-            .map_err(|error| format!("open root operation status: {error}"))?;
-        write_fixed(&root, OPERATION_STATUS_FILE, &operation_status)
-            .map_err(|error| format!("write root operation status: {error}"))
+        write_status(&dir, state, reason)
+            .map_err(|error| format!("write uninstall recovery status: {error}"))
     })();
     if let Err(error) = result {
         log::err("uninstall", &format!("status write failed: {error}"));
     }
+}
+
+// Diagnostic status owns only its recovery member. The leased uninstaller
+// owns operation.json, including the phase and reboot count across restarts.
+fn write_status(dir: &Directory, state: &str, reason: &str) -> std::io::Result<()> {
+    let bounded = reason.chars().take(256).collect::<String>();
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 1,
+        "state": state,
+        "reason": bounded,
+    }))
+    .map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    write_fixed(dir, STATUS_FILE, &bytes)
 }
 
 #[cfg(test)]
@@ -1232,19 +1209,28 @@ fn valid_transaction_name(transaction_id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn validate_only_recovery_transaction(
-    recovery_root: &Directory,
-    transaction_id: &str,
-) -> std::io::Result<()> {
+fn validate_uninstall_recovery(recovery_root: &Directory, transaction_id: &str) -> std::io::Result<()> {
+    use voboost_contract::domain_core::qnx_pairing::INSTALL_RECOVERY_DIRECTORY;
     let names = recovery_root.entry_names_bounded(2)?;
-    if names.iter().all(|name| name == transaction_id) && names.len() <= 1 {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "foreign or multiple recovery transactions are present",
-        ))
+    for name in names {
+        if name == transaction_id {
+            continue;
+        }
+        if name != INSTALL_RECOVERY_DIRECTORY {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "foreign or multiple recovery transactions are present",
+            ));
+        }
+        recovery_root
+            .open_child(INSTALL_RECOVERY_DIRECTORY)?
+            .validate_owner_mode(
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() },
+                0o700,
+            )?;
     }
+    Ok(())
 }
 
 fn open_or_create_recovery_transaction(
@@ -1260,9 +1246,9 @@ fn open_or_create_recovery_transaction(
     let root = Directory::open(root_path)?;
     root.validate_owner_not_writable(unsafe { libc::geteuid() }, unsafe { libc::getegid() })?;
     let recovery_root = root.open_or_create_private_child(RECOVERY_CHILD)?;
-    validate_only_recovery_transaction(&recovery_root, transaction_id)?;
+    validate_uninstall_recovery(&recovery_root, transaction_id)?;
     let transaction = recovery_root.open_or_create_private_child(transaction_id)?;
-    validate_only_recovery_transaction(&recovery_root, transaction_id)?;
+    validate_uninstall_recovery(&recovery_root, transaction_id)?;
     Ok(transaction)
 }
 
@@ -1284,7 +1270,7 @@ fn open_recovery_transaction_existing(
         unsafe { libc::getegid() },
         0o700,
     )?;
-    validate_only_recovery_transaction(&recovery_root, transaction_id)?;
+    validate_uninstall_recovery(&recovery_root, transaction_id)?;
     let transaction = recovery_root.open_child(transaction_id)?;
     transaction.validate_owner_mode(
         unsafe { libc::geteuid() },
@@ -1298,19 +1284,6 @@ fn write_fixed(dir: &Directory, name: &str, bytes: &[u8]) -> std::io::Result<()>
     dir.validate_optional_trusted_file(name, 0o600)?;
     let temp = format!(".{name}.tmp");
     dir.prepare_trusted(&temp, bytes, 0o600)?;
-    dir.rename(&temp, name)?;
-    dir.sync_all()
-}
-
-fn write_fixed_labeled(
-    dir: &Directory,
-    name: &str,
-    bytes: &[u8],
-    context: &str,
-) -> std::io::Result<()> {
-    dir.validate_optional_trusted_file(name, 0o600)?;
-    let temp = format!(".{name}.tmp");
-    dir.prepare_trusted_labeled(&temp, bytes, 0o600, context)?;
     dir.rename(&temp, name)?;
     dir.sync_all()
 }
@@ -1669,6 +1642,43 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_status_cannot_rewind_the_operation_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let operation = root.path().join("operation.json");
+        let journal = b"{\"phase\":\"uninstall-app-remove\",\"rebootCount\":1}\n";
+        std::fs::write(&operation, journal).unwrap();
+        let recovery = open_or_create_recovery_transaction(root.path(), &"a".repeat(64)).unwrap();
+        write_status(&recovery, "triggered", "resume after reboot").unwrap();
+        assert_eq!(std::fs::read(operation).unwrap(), journal);
+        let status = recovery.read_trusted(STATUS_FILE, 4096, 0o600).unwrap();
+        assert!(String::from_utf8(status).unwrap().contains("resume after reboot"));
+    }
+
+    #[test]
+    fn uninstall_recovers_alongside_private_cluster_install_records() {
+        use voboost_contract::domain_core::qnx_pairing::INSTALL_RECOVERY_DIRECTORY;
+
+        let root = tempfile::tempdir().unwrap();
+        let recovery = Directory::open(root.path())
+            .unwrap()
+            .open_or_create_private_child(RECOVERY_CHILD)
+            .unwrap();
+        recovery
+            .open_or_create_private_child(INSTALL_RECOVERY_DIRECTORY)
+            .unwrap();
+        let transaction = "a".repeat(64);
+
+        open_or_create_recovery_transaction(root.path(), &transaction).unwrap();
+        open_recovery_transaction_existing(root.path(), &transaction).unwrap();
+        assert!(open_or_create_recovery_transaction(root.path(), &"b".repeat(64)).is_err());
+
+        let retained = root.path().join(RECOVERY_CHILD).join(INSTALL_RECOVERY_DIRECTORY);
+        std::fs::remove_dir(&retained).unwrap();
+        std::os::unix::fs::symlink(root.path(), retained).unwrap();
+        assert!(open_recovery_transaction_existing(root.path(), &transaction).is_err());
+    }
+
+    #[test]
     fn marker_content_is_exact_and_bounded() {
         assert_eq!(MARKER_BYTES, b"{\"schemaVersion\":1,\"prepared\":true}\n");
         assert!(MARKER_BYTES.len() < 128);
@@ -1677,7 +1687,7 @@ mod tests {
     #[test]
     fn committed_authority_contexts_follow_only_the_compile_time_profile() {
         assert!(!PROTECTED_CONTEXT.is_empty());
-        assert!(!DATA_CONTEXT.is_empty());
+        assert!(!RECOVERY_TREE_CONTEXT.is_empty());
     }
 
     #[test]

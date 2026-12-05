@@ -1041,7 +1041,7 @@ fn enabled_agent(plan: &crate::plan::Plan, agent: &str) -> bool {
         && plan
             .entries
             .iter()
-            .any(|entry| entry.id == agent && entry.enabled)
+            .any(|entry| entry.id == agent && plan.selected(entry))
 }
 /// Called before any desired document is built for a newly observed endpoint.
 pub(crate) fn invalidate_for(

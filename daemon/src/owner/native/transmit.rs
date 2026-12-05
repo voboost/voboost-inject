@@ -150,8 +150,8 @@ impl Sender {
             retry_at: std::time::Instant::now(),
         })
     }
-    pub(super) fn poll(&mut self) -> bool {
-        let mut drained = false;
+    pub(super) fn poll(&mut self) -> Option<&'static str> {
+        let mut drained = None;
         loop {
             match self.replies.try_recv() {
                 Ok(Reply::Ready(result)) => {
@@ -182,9 +182,11 @@ impl Sender {
                             self.unknown.insert(command.source, command.lease.revision);
                         }
                     }
-                    if self.command.is_some() && self.result.is_none() {
+                    if let Some(command) = self.command.as_ref().filter(|_| self.result.is_none()) {
                         self.result = Some(result);
-                        drained = result != Ok(Transmission::Waiting(Wait::Inputs));
+                        if result != Ok(Transmission::Waiting(Wait::Inputs)) {
+                            drained = Some(command.source);
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -568,7 +570,7 @@ mod tests {
         while sender.in_flight() {
             assert!(Instant::now() < deadline);
             assert!(
-                !sender.poll(),
+                sender.poll().is_none(),
                 "no command was sent, so feedback remains valid"
             );
             std::thread::yield_now();
@@ -667,7 +669,7 @@ mod tests {
         assert!(frames.try_recv().is_err());
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !sender.poll() {
+        while sender.poll().is_none() {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }

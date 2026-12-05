@@ -421,7 +421,9 @@ pub(crate) fn report_native_command(
                 && command.identity == identity
                 && matches!(
                     command.phase,
-                    NativeCommandPhase::Execute | NativeCommandPhase::Cancelled
+                    NativeCommandPhase::Offered
+                        | NativeCommandPhase::Execute
+                        | NativeCommandPhase::Cancelled
                 )
         }
         Outcome::NativeCommandReported {
@@ -650,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn native_command_claim_requires_an_execute_or_cancelled_grant() {
+    fn native_command_claim_preserves_the_returned_phase_for_the_exact_identity() {
         use voboost_contract::runtime_owner::{
             NativeCommandEnvelope, NativeCommandPhase, NativeCommandStatus,
         };
@@ -690,13 +692,17 @@ mod tests {
                 },
                 || report_native_command(semantic_identity(), 20, 30, NativeCommandStatus::Claim),
             );
-            assert_eq!(result.is_ok(), phase != NativeCommandPhase::Offered);
+            assert!(matches!(
+                result.unwrap(),
+                Outcome::NativeCommand { command: Some(command), .. }
+                    if command.phase == phase && command.identity == semantic_identity()
+            ));
             worker.join().unwrap();
         }
     }
 
     #[test]
-    fn native_command_claim_can_wait_without_an_execution_grant() {
+    fn retired_native_command_claim_can_clear_the_published_grant() {
         use voboost_contract::runtime_owner::NativeCommandStatus;
         let (client, mut server) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {

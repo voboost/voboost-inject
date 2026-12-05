@@ -14,6 +14,7 @@ struct Snapshot {
     identity: String,
     fields: BTreeMap<String, u8>,
     service_running: bool,
+    input_error: Option<(String, bool)>,
 }
 
 enum Observation {
@@ -119,6 +120,7 @@ impl Inputs {
                 identity: "fixture".into(),
                 fields,
                 service_running: false,
+                input_error: None,
             }),
             observed: Stamp::now(),
             next: Instant::now(),
@@ -151,13 +153,17 @@ impl Inputs {
                 Observation::Snapshot(captured_at, result) => {
                     self.pending = false;
                     let available = result.is_ok();
-                    self.error = result
-                        .as_ref()
-                        .err()
-                        .filter(|error| {
-                            self.bootstrap && error.kind() != io::ErrorKind::Unsupported
-                        })
-                        .map(|error| (error.to_string(), transient(error)));
+                    self.error = if self.bootstrap {
+                        match result.as_ref() {
+                            Ok(snapshot) => snapshot.input_error.clone(),
+                            Err(error) if error.kind() != io::ErrorKind::Unsupported => {
+                                Some((error.to_string(), transient(error)))
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
                     let snapshot = result.ok();
                     self.service_seen |= snapshot
                         .as_ref()
@@ -298,76 +304,109 @@ pub(super) fn property(_: &str) -> io::Result<String> {
     ))
 }
 
+fn input_stage<T>(stage: &str, observed: io::Result<T>) -> io::Result<T> {
+    observed.map_err(|error| {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(error.kind(), format!("{stage}: {error}"))
+        } else {
+            error
+        }
+    })
+}
+
 fn observe() -> io::Result<Snapshot> {
-    let user = property("persist.sys.qg.userid")?;
-    let multi = property("persist.sys.qg.multiuser")?;
+    let user = input_stage("OEM user property", property("persist.sys.qg.userid"))?;
+    let multi = input_stage("OEM multiuser property", property("persist.sys.qg.multiuser"))?;
     let account_path = Path::new("/private/configs/token/accountInfo");
-    let account = bounded_account(account_path)?;
-    let is_guest = guest(&account)?;
-    let mut service_running = !bootstrap_ready()?;
-    let path = resolve(&user, &multi)?;
-    let before = database_identity(&path)?;
-    let rows = read(&path)?;
+    let account = bounded_account(account_path);
+    let mut service_running = !input_stage("OEM CAN service observation", bootstrap_ready())?;
+    let path = input_stage("OEM settings database lookup", resolve(&user, &multi))?;
+    let before = input_stage("OEM settings database identity", database_identity(&path))?;
+    let rows = input_stage("OEM settings database read", read(&path))?;
     ensure_database_identity(&path, before)?;
     service_running |= !bootstrap_ready()?;
     if property("persist.sys.qg.userid")? != user
         || property("persist.sys.qg.multiuser")? != multi
-        || bounded_account(account_path)? != account
         || resolve(&user, &multi)? != path
     {
         return Err(invalid());
     }
-    let fields = boot_fields(&rows, is_guest)?;
+    let account = account.and_then(|before| {
+        if bounded_account(account_path)? != before {
+            return Err(invalid());
+        }
+        let is_guest = guest(&before)?;
+        Ok((before, is_guest))
+    });
+    let account_error = account.as_ref().err().map(|error| {
+        (
+            format!("OEM account observation: {error}"),
+            transient(error),
+        )
+    });
+    let boot = boot_fields(&rows, account.as_ref().ok().map(|(_, is_guest)| *is_guest));
     // Identity never leaves this private cache and is never logged.
+    let account = account.map(|(account, _)| account).unwrap_or_default();
     Ok(Snapshot {
         identity: format!("{user}\n{multi}\n{account}\n{}", path.display()),
-        fields,
+        fields: boot.values,
         service_running,
+        input_error: boot
+            .invalid_group
+            .map(|reason| (reason.into(), false))
+            .or(account_error),
     })
 }
 
-fn boot_fields(
-    rows: &BTreeMap<String, String>,
-    is_guest: bool,
-) -> io::Result<BTreeMap<String, u8>> {
-    // OEM ACC2 chooses remembered settings by this scalar, not the current account file.
-    let restore_guest = match rows.get("VehicleAccountInfo") {
-        Some(value) => value.parse::<i32>().map_err(|_| invalid())? == 1,
-        None => true,
+struct BootFields {
+    values: BTreeMap<String, u8>,
+    invalid_group: Option<&'static str>,
+}
+
+fn boot_fields(rows: &BTreeMap<String, String>, is_guest: Option<bool>) -> BootFields {
+    let by_name = |key: &str, fallback: u8, max: u8| {
+        rows.get(key)
+            .map_or(Ok(fallback), |value| value.parse::<u8>())
+            .ok()
+            .filter(|value| *value <= max)
     };
-    let value = |key: &str, default: u8, max: u8| -> io::Result<u8> {
-        let value = rows.get(key).map_or(Ok(default), |value| {
-            value.parse::<u8>().map_err(|_| invalid())
-        })?;
-        if value > max {
-            Err(invalid())
+    let mut values = BTreeMap::new();
+    let warning = by_name("HUM_TBOX_DAILY_REPEAT", 0, 1);
+    if let Some(warning) = warning {
+        values.insert("HUM_TBOX_DAILY_REPEAT".into(), warning);
+    }
+    // ACC2 uses the stored profile for EPS/propulsion and the current
+    // account for retention. The pedestrian warning only uses daily repeat.
+    let driving = is_guest.and_then(|is_guest| {
+        let account = rows
+            .get("VehicleAccountInfo")
+            .map_or(Ok(1), |value| value.parse::<i32>())
+            .ok()?;
+        let (eps, power) = if account == 1 {
+            (2, 1)
         } else {
-            Ok(value)
-        }
+            (
+                by_name("EPS_MODE_SET", 2, 3)?,
+                by_name("PROP_MODE_SET", 1, 3)?,
+            )
+        };
+        Some([
+            ("EPS_MODE_SET".into(), eps),
+            ("DRIVING_MODE_RETAIN".into(), if is_guest { 1 } else { 2 }),
+            ("PROP_MODE_SET".into(), power),
+        ])
+    });
+    let invalid_group = match (warning.is_none(), is_guest.is_some() && driving.is_none()) {
+        (true, true) => Some("OEM pedestrian warning and driving settings invalid"),
+        (true, false) => Some("OEM pedestrian warning settings invalid"),
+        (false, true) => Some("OEM driving settings invalid"),
+        (false, false) => None,
     };
-    Ok(BTreeMap::from([
-        (
-            "EPS_MODE_SET".into(),
-            if restore_guest {
-                2
-            } else {
-                value("EPS_MODE_SET", 2, 3)?
-            },
-        ),
-        ("DRIVING_MODE_RETAIN".into(), if is_guest { 1 } else { 2 }),
-        (
-            "PROP_MODE_SET".into(),
-            if restore_guest {
-                1
-            } else {
-                value("PROP_MODE_SET", 1, 3)?
-            },
-        ),
-        (
-            "HUM_TBOX_DAILY_REPEAT".into(),
-            value("HUM_TBOX_DAILY_REPEAT", 0, 1)?,
-        ),
-    ]))
+    values.extend(driving.into_iter().flatten());
+    BootFields {
+        values,
+        invalid_group,
+    }
 }
 
 fn bounded_account(path: &Path) -> io::Result<String> {
@@ -480,7 +519,7 @@ pub(super) fn bootstrap_ready() -> io::Result<bool> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let mut count = 0;
-    for entry in std::fs::read_dir("/proc")? {
+    for entry in input_stage("proc inventory", std::fs::read_dir("/proc"))? {
         let entry = entry?;
         if entry
             .file_name()
@@ -497,30 +536,68 @@ pub(super) fn bootstrap_ready() -> io::Result<bool> {
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => return input_stage("proc PID ownership", Err(error)),
         };
-        if can_service_process(metadata.uid(), || {
-            let file = match std::fs::File::open(path.join("cmdline")) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let mut bytes = Vec::new();
-            file.take(4097).read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
-        })? {
+        if can_service_process(
+            metadata.uid(),
+            || process_context(&path),
+            || {
+                let file = match std::fs::File::open(path.join("cmdline")) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return input_stage("system UID command line open", Err(error)),
+                };
+                let mut bytes = Vec::new();
+                input_stage("system UID command line read", file.take(4097).read_to_end(&mut bytes))?;
+                Ok(Some(bytes))
+            },
+        )? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
+#[cfg(target_os = "android")]
+fn process_context(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let mut context = [0u8; 256];
+    let count = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"security.selinux".as_ptr(),
+            context.as_mut_ptr().cast(),
+            context.len(),
+        )
+    };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(context[..count as usize].to_vec())
+}
+
+#[cfg(not(target_os = "android"))]
+fn process_context(_: &Path) -> io::Result<Vec<u8>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 fn can_service_process(
     uid: u32,
+    context: impl FnOnce() -> io::Result<Vec<u8>>,
     read: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<bool> {
-    // Both retained OEM manifests bind this package to android.uid.system.
+    // The stock platform-signed CAN APK runs as android.uid.system in system_app.
+    // Native system-UID processes are outside this app domain.
     if uid != 1000 {
+        return Ok(false);
+    }
+    let label = match context() {
+        Ok(label) => label,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if label.strip_suffix(b"\0").unwrap_or(&label) != b"u:r:system_app:s0" {
         return Ok(false);
     }
     let Some(bytes) = read()? else {
@@ -742,29 +819,105 @@ mod tests {
     #[test]
     fn bootstrap_scan_skips_unrelated_root_without_opening_its_cmdline() {
         for uid in [0, 1001, 10000] {
-            assert!(!can_service_process(uid, || panic!("foreign cmdline opened")).unwrap());
+            assert!(!can_service_process(
+                uid,
+                || panic!("foreign context read"),
+                || { panic!("foreign cmdline opened") }
+            )
+            .unwrap());
         }
     }
 
     #[test]
     fn bootstrap_scan_keeps_unreadable_system_candidates_fail_closed() {
         assert_eq!(
-            can_service_process(1000, || Err(io::ErrorKind::PermissionDenied.into()))
-                .unwrap_err()
-                .kind(),
+            can_service_process(
+                1000,
+                || Err(io::ErrorKind::PermissionDenied.into()),
+                || panic!("unidentified process cmdline opened"),
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert!(!can_service_process(1000, || Ok(None)).unwrap());
-        assert!(!can_service_process(1000, || Ok(Some(b"other.service\0".to_vec()))).unwrap());
-        assert!(can_service_process(1000, || {
-            Ok(Some(b"com.qinggan.canbus.service\0argument\0".to_vec()))
-        })
+        assert_eq!(
+            can_service_process(
+                1000,
+                || Ok(b"u:r:system_app:s0".to_vec()),
+                || Err(io::ErrorKind::PermissionDenied.into())
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            !can_service_process(1000, || Ok(b"u:r:system_app:s0".to_vec()), || Ok(None))
+                .unwrap()
+        );
+        assert!(!can_service_process(
+            1000,
+            || Ok(b"u:r:system_app:s0".to_vec()),
+            || Ok(Some(b"other.service\0".to_vec()))
+        )
         .unwrap());
-        assert!(!can_service_process(1000, || {
-            Ok(Some(b"com.qinggan.canbus.service:other\0".to_vec()))
-        })
+        assert!(can_service_process(
+            1000,
+            || Ok(b"u:r:system_app:s0".to_vec()),
+            || { Ok(Some(b"com.qinggan.canbus.service\0argument\0".to_vec())) }
+        )
         .unwrap());
-        assert!(can_service_process(1000, || Ok(Some(vec![0; 4097]))).is_err());
+        assert!(!can_service_process(
+            1000,
+            || Ok(b"u:r:system_app:s0".to_vec()),
+            || { Ok(Some(b"com.qinggan.canbus.service:other\0".to_vec())) }
+        )
+        .unwrap());
+        assert!(can_service_process(
+            1000,
+            || Ok(b"u:r:system_app:s0".to_vec()),
+            || Ok(Some(vec![0; 4097]))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unrelated_native_services_are_excluded_by_label_without_reading_cmdline() {
+        for label in [
+            b"u:r:servicemanager:s0".as_slice(),
+            b"u:r:hwservicemanager:s0\0",
+            b"u:r:vndservicemanager:s0",
+            b"u:r:hal_keymaster_default:s0",
+            b"u:r:hal_allocator_default:s0",
+            b"u:r:hal_configstore_default:s0",
+            b"u:r:can_simulator:s0",
+            b"u:r:hal_:s0",
+            b"u:r:hal_configstore_default:s0\0extra",
+            b"u:r:hwservicemanager_fake:s0",
+            b"u:r:hwservicemanager:s0\0extra",
+            b"u:r:thermalserviced:s0",
+            b"u:r:surfaceflinger:s0",
+            b"u:r:gatekeeperd:s0",
+            b"u:r:system_server:s0",
+        ] {
+            assert!(!can_service_process(
+                1000,
+                || Ok(label.to_vec()),
+                || { panic!("unrelated native service cmdline opened") }
+            )
+            .unwrap());
+        }
+        for label in [b"u:r:system_app:s0".as_slice(), b"u:r:system_app:s0\0"] {
+            assert_eq!(
+                can_service_process(
+                    1000,
+                    || Ok(label.to_vec()),
+                    || { Err(io::ErrorKind::PermissionDenied.into()) }
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]
@@ -823,6 +976,7 @@ mod tests {
                     identity: "fixture-ready".into(),
                     fields: BTreeMap::from([("EPS_MODE_SET".into(), 2)]),
                     service_running: false,
+                    input_error: None,
                 }),
             ))
             .unwrap();
@@ -919,6 +1073,7 @@ mod tests {
                     identity: "fixture".into(),
                     fields: BTreeMap::from([("EPS_MODE_SET".into(), 3)]),
                     service_running: false,
+                    input_error: None,
                 }),
             ))
             .unwrap();
@@ -991,7 +1146,7 @@ mod tests {
             ("EPS_MODE_SET".into(), "3".into()),
             ("PROP_MODE_SET".into(), "2".into()),
         ]);
-        let boot = boot_fields(&rows, true).unwrap();
+        let boot = boot_fields(&rows, Some(true)).values;
         assert_eq!(boot.get("EPS_MODE_SET"), Some(&2));
         assert_eq!(boot.get("PROP_MODE_SET"), Some(&1));
         let mut inputs = Inputs::fixture(boot);
@@ -1002,7 +1157,7 @@ mod tests {
         assert_eq!(inputs.read(&["EPS_MODE_SET"]), Read::Unavailable);
         let mut rows = rows;
         rows.insert("VehicleAccountInfo".into(), "2".into());
-        let login = boot_fields(&rows, false).unwrap();
+        let login = boot_fields(&rows, Some(false)).values;
         assert_eq!(login.get("EPS_MODE_SET"), Some(&3));
         assert_eq!(login.get("PROP_MODE_SET"), Some(&2));
     }
@@ -1013,14 +1168,66 @@ mod tests {
             ("EPS_MODE_SET".into(), "3".into()),
             ("PROP_MODE_SET".into(), "2".into()),
         ]);
-        let logged_in_now = boot_fields(&rows, false).unwrap();
+        let logged_in_now = boot_fields(&rows, Some(false)).values;
         assert_eq!(logged_in_now.get("EPS_MODE_SET"), Some(&2));
         assert_eq!(logged_in_now.get("PROP_MODE_SET"), Some(&1));
         assert_eq!(logged_in_now.get("DRIVING_MODE_RETAIN"), Some(&2));
         rows.insert("VehicleAccountInfo".into(), "2".into());
-        let guest_now = boot_fields(&rows, true).unwrap();
+        let guest_now = boot_fields(&rows, Some(true)).values;
         assert_eq!(guest_now.get("EPS_MODE_SET"), Some(&3));
         assert_eq!(guest_now.get("PROP_MODE_SET"), Some(&2));
         assert_eq!(guest_now.get("DRIVING_MODE_RETAIN"), Some(&1));
+    }
+
+    #[test]
+    fn unavailable_account_blocks_forced_ev_but_retains_the_warning_field() {
+        let rows = BTreeMap::from([
+            ("HUM_TBOX_DAILY_REPEAT".into(), "1".into()),
+            ("VehicleAccountInfo".into(), "2".into()),
+            ("EPS_MODE_SET".into(), "3".into()),
+            ("PROP_MODE_SET".into(), "2".into()),
+        ]);
+        let mut inputs = Inputs::fixture(boot_fields(&rows, None).values);
+        assert_eq!(
+            inputs.read(&["HUM_TBOX_DAILY_REPEAT"]),
+            Read::Value(vec![1])
+        );
+        assert_eq!(
+            inputs.read(&["EPS_MODE_SET", "DRIVING_MODE_RETAIN", "PROP_MODE_SET"]),
+            Read::Unavailable
+        );
+        inputs.snapshot.as_mut().unwrap().fields = boot_fields(&rows, Some(false)).values;
+        assert_eq!(
+            inputs.read(&["EPS_MODE_SET", "DRIVING_MODE_RETAIN", "PROP_MODE_SET"]),
+            Read::Value(vec![3, 2, 2])
+        );
+    }
+
+    #[test]
+    fn invalid_early_fields_block_only_commands_that_depend_on_them() {
+        const WARNING: [&str; 1] = ["HUM_TBOX_DAILY_REPEAT"];
+        const DRIVING: [&str; 3] = ["EPS_MODE_SET", "DRIVING_MODE_RETAIN", "PROP_MODE_SET"];
+        let mut rows = BTreeMap::from([
+            (WARNING[0].into(), "1".into()),
+            ("VehicleAccountInfo".into(), "2".into()),
+            (DRIVING[0].into(), "malformed".into()),
+            (DRIVING[2].into(), "2".into()),
+        ]);
+        let boot = boot_fields(&rows, Some(false));
+        assert_eq!(boot.invalid_group, Some("OEM driving settings invalid"));
+        let inputs = Inputs::fixture(boot.values);
+        assert_eq!(inputs.read(&WARNING), Read::Value(vec![1]));
+        assert_eq!(inputs.read(&DRIVING), Read::Unavailable);
+
+        rows.insert(DRIVING[0].into(), "3".into());
+        rows.insert(WARNING[0].into(), "2".into());
+        let boot = boot_fields(&rows, Some(false));
+        assert_eq!(
+            boot.invalid_group,
+            Some("OEM pedestrian warning settings invalid")
+        );
+        let inputs = Inputs::fixture(boot.values);
+        assert_eq!(inputs.read(&WARNING), Read::Unavailable);
+        assert_eq!(inputs.read(&DRIVING), Read::Value(vec![3, 2, 2]));
     }
 }

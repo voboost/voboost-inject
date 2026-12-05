@@ -69,6 +69,7 @@ pub(super) fn start(root: &Path, boot: &str, logger: Arc<Mutex<Log>>) {
         .spawn(move || {
             let mut connection = None;
             let mut retry = Duration::from_millis(250);
+            let mut previous_failure = None;
             let cancel = Arc::new(AtomicBool::new(false));
             let mut maintenance_at = Instant::now() + Duration::from_secs(60);
             while !STOP.load(Ordering::Relaxed) {
@@ -76,15 +77,39 @@ pub(super) fn start(root: &Path, boot: &str, logger: Arc<Mutex<Log>>) {
                     let _ = journal.maintain();
                     maintenance_at = Instant::now() + Duration::from_secs(60);
                 }
-                let result = poll(&root, &logger, &mut journal, &mut connection, &cancel);
+                let mut stage = "configuration";
+                let result = poll(
+                    &root,
+                    &logger,
+                    &mut journal,
+                    &mut connection,
+                    &cancel,
+                    &mut stage,
+                );
                 let wait = match result {
                     Ok(result) => {
+                        previous_failure = None;
                         retry = Duration::from_millis(250);
                         let (status, wait) = result;
                         let _ = journal.set_status(status);
                         wait
                     }
                     Err(failure) => {
+                        if previous_failure != Some((stage, failure)) {
+                            if let Ok(mut log) = logger.lock() {
+                                let _ = log.append(
+                                    super::log::Level::Debug,
+                                    super::log::Source::daemon(),
+                                    "cluster-log",
+                                    "QNX log pull failed",
+                                    std::collections::BTreeMap::from([
+                                        ("stage".into(), stage.into()),
+                                        ("category".into(), format!("{failure:?}")),
+                                    ]),
+                                );
+                            }
+                            previous_failure = Some((stage, failure));
+                        }
                         connection = None;
                         let delay = retry;
                         retry = (retry * 2).min(Duration::from_secs(5));
@@ -110,6 +135,7 @@ fn poll(
     journal: &mut Journal,
     connection: &mut Option<Connection>,
     cancel: &Arc<AtomicBool>,
+    stage: &mut &'static str,
 ) -> Result<(Status, Duration), Failure> {
     SLOT.reap();
     let root_dir = Directory::open(root).map_err(|_| Failure::Configuration)?;
@@ -149,6 +175,7 @@ fn poll(
                     )
                     .map_err(|_| Failure::Configuration)?,
                 );
+                *stage = "start-transport";
                 let actor =
                     Actor::spawn(&SLOT, code, config, cancel.clone()).map_err(transport_failure)?;
                 State::Ready { pairing, actor }
@@ -164,12 +191,14 @@ fn poll(
         Some(State::Ready { actor, .. }) => actor,
         _ => return Ok((Status::Unpaired, Duration::from_secs(5))),
     };
+    *stage = "read-watermark";
     let ack = journal.position().map_err(|_| Failure::Storage)?;
     let request = Request { ack }.encode().map_err(|_| Failure::Protocol)?;
-    let response = exchange(actor, &request)?;
+    let response = exchange(actor, &request, stage)?;
     let wait = match response {
         Response::Idle => Duration::from_secs(2),
         Response::Batch(batch) => {
+            *stage = "persist-batch";
             journal
                 .append(logger, &batch)
                 .map_err(|_| Failure::Storage)?;
@@ -200,18 +229,53 @@ fn transport_failure(error: io::Error) -> Failure {
     }
 }
 
-fn exchange(actor: &Actor, request: &[u8]) -> Result<Response, Failure> {
+fn exchange(actor: &Actor, request: &[u8], stage: &mut &'static str) -> Result<Response, Failure> {
     const CLUSTER_LOG_REQUEST: u32 = 2;
     if request.len() > cluster_log::MAX_REQUEST_BYTES {
         return Err(Failure::Protocol);
     }
     let deadline = Instant::now() + Duration::from_secs(4);
+    *stage = "send-operation";
     actor
         .integer(CLUSTER_LOG_REQUEST, deadline)
         .map_err(transport_failure)?;
+    *stage = "send-request";
     actor.write(request, deadline).map_err(transport_failure)?;
+    *stage = "receive-response";
+    let header = actor.number(deadline).map_err(transport_failure)?;
+    let remote_stage = match header as i32 {
+        -1 => Some("tcp-connect"),
+        -2 => Some("tls-handshake"),
+        -3 => Some("tls-send-request"),
+        -4 => Some("tls-read-response"),
+        -5 => Some("tls-context"),
+        -6 => Some("tls-client-certificate-time"),
+        -7 => Some("tls-credential-store"),
+        -8 => Some("tls-key-manager"),
+        -9 => Some("tls-client-identity"),
+        -10 => Some("tls-provider"),
+        -11 => Some("tls-client-certificate-dates"),
+        -12 => Some("tls-client-certificate-dates-missing"),
+        -13 => Some("tls-client-certificate-dates-security"),
+        -14 => Some("tls-client-certificate-parse"),
+        -15 => Some("tcp-connect-timeout"),
+        -16 => Some("tcp-connect-no-route"),
+        -17 => Some("tcp-connect-error"),
+        -18 => Some("tcp-connect-denied"),
+        -19 => Some("tcp-connect-unknown-host"),
+        -20 => Some("tcp-connect-socket-error"),
+        -21 => Some("tcp-connect-bad-descriptor"),
+        -22 => Some("tcp-connect-address-unavailable"),
+        -23 => Some("tcp-socket-create"),
+        _ => None,
+    };
+    if let Some(remote_stage) = remote_stage {
+        *stage = remote_stage;
+        return Err(Failure::Transport);
+    }
     let bytes = actor
-        .read(cluster_log::MAX_FRAME_BYTES, deadline)
+        .read_sized(header, cluster_log::MAX_FRAME_BYTES, deadline)
         .map_err(transport_failure)?;
+    *stage = "parse-response";
     Response::parse(&bytes).map_err(|_| Failure::Protocol)
 }

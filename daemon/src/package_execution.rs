@@ -196,19 +196,6 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "android")]
-fn android_boot_completed() -> bool {
-    unsafe extern "C" {
-        fn __system_property_get(
-            name: *const libc::c_char,
-            value: *mut libc::c_char,
-        ) -> libc::c_int;
-    }
-    let mut value = [0 as libc::c_char; 92];
-    (unsafe { __system_property_get(c"sys.boot_completed".as_ptr(), value.as_mut_ptr()) == 1 })
-        && value[0] == b'1' as libc::c_char
-}
-
 type OwnedJob = (
     String,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -228,9 +215,6 @@ impl Worker {
         generation: &generation::VerifiedGeneration,
         startup: plan::Startup,
     ) -> Result<bool, String> {
-        if self.wait_for_boot(startup, android_boot_completed()) {
-            return Ok(false);
-        }
         let key = format!("{}:{:?}", generation.id, startup);
         let ready = verify_receipt(generation, startup).is_ok();
         let generation = generation.clone();
@@ -238,14 +222,6 @@ impl Worker {
             reconcile(&generation, startup, &cancelled)
         })
     }
-    fn wait_for_boot(&mut self, startup: plan::Startup, completed: bool) -> bool {
-        let waiting = startup != plan::Startup::None && !completed;
-        if waiting {
-            self.quiesce();
-        }
-        waiting
-    }
-
     fn poll_with(
         &mut self,
         key: String,
@@ -322,15 +298,6 @@ mod worker_tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-    #[test]
-    fn apk_scheduling_waits_for_android_boot_but_disabling_never_waits() {
-        let mut worker = Worker::default();
-        assert!(worker.wait_for_boot(plan::Startup::Interface, false));
-        assert!(!worker.is_active());
-        assert!(!worker.wait_for_boot(plan::Startup::Interface, true));
-        assert!(!worker.wait_for_boot(plan::Startup::None, false));
-    }
-
     #[test]
     fn held_package_service_does_not_block_vehicle_registration_reads_or_completion() {
         let mut worker = Worker::default();

@@ -1,6 +1,7 @@
 //! Root-only bridge for the retained, signed native uninstall transaction.
 use super::*;
 use std::io::Read;
+use voboost_shared::pw_transport_process::actor::Config;
 
 const FINAL_REPORT: &str = "uninstall-final-report.vbc";
 const PROVISIONAL_REPORT: &str = "uninstall-provisional-report.vbc";
@@ -135,44 +136,12 @@ fn export_not_requested(dir: &Directory, provision: &Provision, state: &State) -
 }
 
 fn verify_final(bytes: &[u8], provision: &Provision, request: &Request) -> Result<()> {
-    use voboost_contract::domain_core::domain_operation::{
-        AuthenticatedReport, InstalledEvidence, Operation, Outcome, Phase,
-    };
-    if request.kind != RequestKind::Uninstall {
-        return Err("native absence has no retained uninstall request".into());
+    if request.pair_id != provision.pair_id || request.authority_epoch != provision.authority_epoch {
+        return Err("native absence request differs from the paired authority".into());
     }
-    let report = AuthenticatedReport::verify(
-        bytes,
-        &VerifyingKey::from_bytes(&raw32(&provision.qnx_public_key)?)
-            .map_err(|_| "invalid native absence authority")?,
-        &provision.pair_id,
-        &provision.authority_epoch,
-        &request.challenge,
-        &request.transaction_id,
-        request
-            .release_manifest_sha256
-            .as_deref()
-            .ok_or("uninstall product absent")?,
-    )?;
-    if report.report.domain != Domain::Cluster
-        || report.report.operation != Operation::Uninstall
-        || report.report.phase != Phase::Complete
-        || report.report.outcome != Outcome::Completed
-        || report.report.catalog_sha256 != request.catalog_sha256
-    {
-        return Err("native absence report is unrelated".into());
-    }
-    let Some(InstalledEvidence::QnxAbsence { startup, .. }) = report.report.installed_evidence
-    else {
-        return Err("signed native absence evidence missing".into());
-    };
-    if startup.path != "/scripts/startup_cluster.sh"
-        || startup.original_sha256
-            != "c26b4913707a1e96933f48a07d6957857cc52853a7e405eb29b2adab9b84f47a"
-    {
-        return Err("native absence startup differs".into());
-    }
-    Ok(())
+    let key = VerifyingKey::from_bytes(&raw32(&provision.qnx_public_key)?)
+        .map_err(|_| "invalid native absence authority")?;
+    voboost_contract::domain_core::domain_operation::verify_qnx_absence(bytes, &key, request)
 }
 
 pub(super) fn completion_verified(
@@ -199,8 +168,14 @@ fn export(store: &Store) -> Result<Vec<u8>> {
 
 fn export_for_actor(store: &Store, actor: Option<Actor>) -> Result<Vec<u8>> {
     let dir = store.directory()?;
+    let wait = if actor == Some(Actor::Observer) {
+        // A one-shot desktop observer has no daemon loop to retry mailbox contention.
+        Duration::from_millis(750)
+    } else {
+        Duration::from_millis(20)
+    };
     let _lock = dir
-        .lock_transaction(Duration::from_millis(20))
+        .lock_transaction(wait)
         .map_err(|e| e.to_string())?;
     let Some((provision, key)) = store.provision(&dir)? else {
         for name in [
@@ -362,6 +337,97 @@ pub(crate) fn export_production() -> Result<Vec<u8>> {
     export_for_actor(&Store::production(), Some(Actor::Observer))
 }
 
+pub(super) fn publish_verified_completion(store: &Store) -> Result<()> {
+    // The Android uninstaller reads this durable projection after handoff.
+    // Rebuild it from the verified receipt even after a crash between publication steps.
+    let bytes = export_for_actor(store, None)?;
+    let authority: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if authority["state"] != "completed" {
+        return Err("signed Cluster completion not published".into());
+    }
+    Ok(())
+}
+
+pub(super) struct PendingDelivery {
+    pub(super) config: Config,
+    pub(super) header: Vec<u8>,
+    pub(super) request: Vec<u8>,
+}
+
+pub(super) fn pending_delivery(store: &Store, expected: &Request) -> Result<PendingDelivery> {
+    let dir = store.directory()?;
+    let _lock = dir
+        .lock_transaction(Duration::from_millis(20))
+        .map_err(|error| error.to_string())?;
+    let (provision, key) = store
+        .provision(&dir)?
+        .ok_or("Cluster transport has no pairing")?;
+    let state = retained_uninstall_state(&dir)?;
+    let pending = state
+        .pending
+        .ok_or("Cluster transport has no removal request")?;
+    let (signed, bytes) =
+        voboost_shared::cluster_mailbox::read_signed_request(&dir, &provision, &key)?
+            .ok_or("Cluster signed removal request is absent")?;
+    let expected_bytes = encode(expected)?;
+    if encode(&pending.request)? != expected_bytes
+        || encode(&signed)? != expected_bytes
+        || pending.files.len() != 1
+        || pending.files[0].size != bytes.len() as u64
+    {
+        return Err("Cluster transport does not own the retained removal request".into());
+    }
+    let header = cluster_wire::NetworkHeader {
+        protocol_version: 1,
+        files: pending.files,
+    }
+    .canonical_bytes()?;
+    let config = Config::read_paired(&dir, provision.transport)
+        .map_err(|error| format!("load pinned Cluster transport: {error}"))?;
+    Ok(PendingDelivery {
+        config,
+        header,
+        request: bytes,
+    })
+}
+
+pub(super) fn import_preparation(store: &Store, expected: &Request, receipt: &[u8]) -> Result<()> {
+    let dir = store.directory()?;
+    let _lock = dir
+        .lock_transaction(Duration::from_millis(20))
+        .map_err(|error| error.to_string())?;
+    let (provision, _) = store
+        .provision(&dir)?
+        .ok_or("Cluster preparation has no pairing")?;
+    let state = retained_uninstall_state(&dir)?;
+    let request = &state
+        .pending
+        .as_ref()
+        .ok_or("Cluster preparation has no removal request")?
+        .request;
+    if encode(request)? != encode(expected)? {
+        return Err("Cluster preparation belongs to another removal request".into());
+    }
+    verify_uninstall_report(receipt, &provision, request)?;
+    if dir
+        .entry_exists(UNINSTALL_REPORT)
+        .map_err(|error| error.to_string())?
+    {
+        return verify_uninstall_report(
+            &dir.read_trusted(UNINSTALL_REPORT, 65536, 0o600)
+                .map_err(|error| error.to_string())?,
+            &provision,
+            request,
+        );
+    }
+    store.write_artifact(
+        &dir,
+        voboost_contract::runtime_owner::ClusterArtifact::UninstallReport,
+        receipt,
+    )
+}
+
 pub(crate) fn export_device_production() -> Result<Vec<u8>> {
     export_for_actor(&Store::production(), Some(Actor::Device))
 }
@@ -370,7 +436,7 @@ pub(crate) fn uninstall_provision() -> Result<Option<Provision>> {
     let store = Store::production();
     let dir = store.directory()?;
     let _lock = dir
-        .lock_transaction(Duration::from_millis(20))
+        .lock_transaction(Duration::from_secs(2))
         .map_err(|error| error.to_string())?;
     Ok(store.provision(&dir)?.map(|(provision, _)| provision))
 }
@@ -530,12 +596,19 @@ pub(crate) fn import_production(source: &Path) -> Result<()> {
     guard.verify_owner()
 }
 
-pub(crate) fn import_verified_bytes_production(bytes: &[u8]) -> Result<()> {
-    let guard = crate::operation_contract::GenerationGuard::acquire_in(Path::new(
-        crate::config::ROOT_ZONE,
-    ))?;
+pub(super) fn import_verified_bytes_production(
+    bytes: &[u8],
+    lease: Option<&crate::operation_contract::OperationLease>,
+) -> Result<()> {
+    let guard = super::prepare_uninstall_guard(Path::new(crate::config::ROOT_ZONE), lease)?;
     import(&Store::production(), bytes)?;
-    guard.verify_owner()
+    if let Some(guard) = guard {
+        guard.verify_owner()?;
+    }
+    if let Some(lease) = lease {
+        lease.verify_owner()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -646,11 +719,13 @@ mod tests {
             .unwrap();
         assert!(!store.prepare_uninstall(&"a".repeat(64)).unwrap());
         assert!(export_for_actor(&store, Some(Actor::Observer)).is_err());
-        assert!(!store
-            .directory()
-            .unwrap()
-            .entry_exists(DELIVERY_OWNER)
-            .unwrap());
+        assert!(
+            !store
+                .directory()
+                .unwrap()
+                .entry_exists(DELIVERY_OWNER)
+                .unwrap()
+        );
         let original = export_for_actor(&store, Some(Actor::Device)).unwrap();
         assert_eq!(
             store
@@ -769,11 +844,13 @@ mod tests {
             },
         };
         let key = SigningKey::from_bytes(&[74; 32]);
-        assert!(provisional(
-            &store,
-            Some(&report.sign(&SigningKey::from_bytes(&[75; 32])).unwrap())
-        )
-        .is_err());
+        assert!(
+            provisional(
+                &store,
+                Some(&report.sign(&SigningKey::from_bytes(&[75; 32])).unwrap())
+            )
+            .is_err()
+        );
         report.report.transaction_id = "9".repeat(64);
         assert!(provisional(&store, Some(&report.sign(&key).unwrap())).is_err());
         report.report.transaction_id = request.transaction_id.clone();
@@ -796,9 +873,17 @@ mod tests {
         );
         assert!(completion_verified(&dir, &provision, request).unwrap());
         assert!(reopened.prepare_uninstall(&"a".repeat(64)).unwrap());
+        let stale: serde_json::Value =
+            serde_json::from_slice(&dir.read_trusted(RECOVERY_AUTHORITY, 65536, 0o600).unwrap())
+                .unwrap();
+        assert_eq!(stale, before);
+        publish_verified_completion(&reopened).unwrap();
+        publish_verified_completion(&reopened).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&dir.read_trusted(RECOVERY_AUTHORITY, 65536, 0o600).unwrap())
+                .unwrap();
         import(&reopened, &signed).unwrap();
         import(&reopened, &signed).unwrap();
-        let after: serde_json::Value = serde_json::from_slice(&export(&reopened).unwrap()).unwrap();
         assert_eq!(after["state"], "completed");
         assert_eq!(after["request"], before["request"]);
         assert_eq!(after["qnxPublicKey"], before["qnxPublicKey"]);
@@ -878,11 +963,13 @@ mod tests {
             },
         };
         let key = SigningKey::from_bytes(&[74; 32]);
-        assert!(import(
-            &store,
-            &report.sign(&SigningKey::from_bytes(&[75; 32])).unwrap()
-        )
-        .is_err());
+        assert!(
+            import(
+                &store,
+                &report.sign(&SigningKey::from_bytes(&[75; 32])).unwrap()
+            )
+            .is_err()
+        );
         report.challenge = "9".repeat(64);
         assert!(import(&store, &report.sign(&key).unwrap()).is_err());
         report.challenge = request.challenge.clone();

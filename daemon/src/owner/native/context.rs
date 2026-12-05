@@ -107,9 +107,7 @@ impl Runtime {
     }
 
     fn electric_click_finished(&mut self, host: &dyn Host) {
-        self.samples.clear();
-        self.feedback_after_ms = super::clock::Stamp::now().boot_ms;
-        self.discard_rx = true;
+        self.invalidate_feedback("vehicle-drive-forced-ev");
         let lease = host
             .admission("vehicle-drive-forced-ev")
             .filter(Admission::current)
@@ -156,8 +154,7 @@ impl Runtime {
                     );
                     return match status {
                         NativeCommandStatus::Accepted => {
-                            self.samples.clear();
-                            self.discard_rx = true;
+                            self.invalidate_feedback(SOURCE);
                             Ok(Some(true))
                         }
                         NativeCommandStatus::Cancelled => Ok(Some(false)),
@@ -212,7 +209,7 @@ impl Runtime {
                 admission,
                 host,
                 samples: self.samples.get(SOURCE),
-                feedback_after_ms: self.feedback_after_ms,
+                feedback_after_ms: self.feedback_after_ms.get(SOURCE).copied(),
                 sender: self.sender.as_mut(),
                 inputs: self.inputs.as_ref(),
                 late: self.late,
@@ -227,9 +224,7 @@ impl Runtime {
             (result, context.accepted)
         };
         if accepted {
-            self.feedback_after_ms = super::clock::Stamp::now().boot_ms;
-            self.samples.clear();
-            self.discard_rx = true;
+            self.invalidate_feedback(SOURCE);
         }
         self.controllers.insert(SOURCE, agent);
         match result {
@@ -439,7 +434,7 @@ impl Runtime {
                     admission,
                     host,
                     samples: self.samples.get(codec.id),
-                    feedback_after_ms: self.feedback_after_ms,
+                    feedback_after_ms: self.feedback_after_ms.get(codec.id).copied(),
                     sender: self.sender.as_mut(),
                     inputs: self.inputs.as_ref(),
                     late: self.late,
@@ -465,9 +460,7 @@ impl Runtime {
                 result = Ok(Progress::Waiting(Wait::Reply));
             }
             if accepted {
-                self.feedback_after_ms = super::clock::Stamp::now().boot_ms;
-                self.samples.clear();
-                self.discard_rx = true;
+                self.invalidate_feedback(codec.id);
             }
             if result != Ok(Progress::Waiting(Wait::Reply)) {
                 let completed = matches!(
@@ -1037,7 +1030,7 @@ mod tests {
         });
         let mut runtime = Runtime::default();
         runtime.electric_action_test_ready();
-        runtime.invalidate_receiver(&std::io::ErrorKind::UnexpectedEof.into(), &mut Vec::new());
+        runtime.invalidate_receiver();
         assert!(!runtime.power_observed);
         runtime.step(&mut host);
         assert!(runtime.power_observed);
@@ -1118,10 +1111,7 @@ mod tests {
                 host.admission = None;
             }
             if next == 4 {
-                runtime.invalidate_receiver(
-                    &std::io::ErrorKind::UnexpectedEof.into(),
-                    &mut Vec::new(),
-                );
+                runtime.invalidate_receiver();
             }
             runtime.electric_click_finished(&host);
             assert!(runtime.controllers.is_empty());
@@ -1137,10 +1127,7 @@ mod tests {
                 assert_eq!(runtime.activated, 2);
             }
             if next == 5 {
-                runtime.invalidate_receiver(
-                    &std::io::ErrorKind::UnexpectedEof.into(),
-                    &mut Vec::new(),
-                );
+                runtime.invalidate_receiver();
                 runtime.step(&mut host);
                 assert!(runtime.electric_action_fence.is_some());
             }
@@ -1417,7 +1404,7 @@ mod tests {
         assert!(runtime.sender.is_none());
     }
     #[test]
-    fn accepted_late_operation_invalidates_all_pre_ack_feedback() {
+    fn accepted_late_operation_only_invalidates_its_source_feedback() {
         let codec = codec();
         let mut owner = owner(codec);
         owner
@@ -1441,6 +1428,17 @@ mod tests {
                 },
             )]),
         );
+        let forced_ev = "vehicle-drive-forced-ev";
+        runtime.samples.insert(
+            forced_ev,
+            BTreeMap::from([(
+                "IVI_SOC_MODESET",
+                super::super::Sample {
+                    value: 5,
+                    received_at: super::super::clock::Stamp::now(),
+                },
+            )]),
+        );
         let events = runtime.step(&mut owner);
         assert!(events.iter().any(|event| matches!(
             event,
@@ -1456,6 +1454,16 @@ mod tests {
                 value: 1
             }]
         );
+        assert!(runtime.sample(codec.id, "HUM_VSP_FUNCTION_SW").is_none());
+        assert_eq!(
+            runtime.sample(forced_ev, "IVI_SOC_MODESET").unwrap().value,
+            5
+        );
+        assert!(runtime.drain_feedback.contains(codec.id));
+        assert!(!runtime.drain_feedback.contains(forced_ev));
+        assert!(runtime.feedback_after_ms.contains_key(codec.id));
+        assert!(!runtime.feedback_after_ms.contains_key(forced_ev));
+        runtime.observe_power(false);
         assert!(runtime.samples.is_empty());
         assert!(runtime.discard_rx);
     }

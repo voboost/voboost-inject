@@ -58,6 +58,9 @@ impl Job {
             },
         }
     }
+    fn publication(&self) -> Option<NativeCommandEnvelope> {
+        (self.result.is_none() || self.cancelled).then(|| self.envelope())
+    }
     fn cancel(&mut self) {
         self.cancelled = true;
         if self.result.is_none() && !self.running() {
@@ -389,19 +392,11 @@ impl Store {
             .jobs
             .get(source)
             .is_some_and(|job| self.command_current(&job.identity));
-        let executing_other = self
-            .command_queue
-            .jobs
-            .iter()
-            .any(|(id, job)| id != source && job.running());
         let command = self.command_queue.jobs.get_mut(source).and_then(|job| {
             if !current {
                 job.cancel();
             }
-            if job.result.is_some() && !job.cancelled || executing_other {
-                return None;
-            }
-            Some(job.envelope())
+            job.publication()
         });
         Ok(Outcome::NativeCommand {
             source: source.into(),
@@ -433,21 +428,16 @@ impl Store {
             }
         }
         let current = self.command_current(&identity);
-        if status == NativeCommandStatus::Claim {
+        let executing_other = if status == NativeCommandStatus::Claim {
             self.touch_transport(&identity.source, pid, epoch)?;
             self.reap_commands();
-            if self
-                .command_queue
+            self.command_queue
                 .jobs
                 .iter()
                 .any(|(source, job)| source != &identity.source && job.running())
-            {
-                return Ok(Outcome::NativeCommand {
-                    source: identity.source,
-                    command: None,
-                });
-            }
-        }
+        } else {
+            false
+        };
         let job = self
             .command_queue
             .jobs
@@ -459,7 +449,9 @@ impl Store {
             if !current {
                 job.cancel();
             }
-            if !job.cancelled && job.result.is_none() {
+            // A pending offer must retain its identity. The implant fences it
+            // permanently if it receives a null command for this source.
+            if !job.cancelled && job.result.is_none() && !executing_other {
                 if job
                     .executor
                     .is_some_and(|executor| executor != (pid, epoch))
@@ -471,7 +463,7 @@ impl Store {
             }
             let outcome = Outcome::NativeCommand {
                 source: identity.source.clone(),
-                command: Some(job.envelope()),
+                command: job.publication(),
             };
             let granted = !was_execute && job.phase == NativeCommandPhase::Execute;
             if granted {
@@ -642,7 +634,7 @@ mod tests {
         }
         let outcome = if claim_directly {
             store.report_command(
-                other_identity,
+                other_identity.clone(),
                 endpoint_pid(),
                 1,
                 NativeCommandStatus::Claim,
@@ -653,10 +645,16 @@ mod tests {
         if !dead {
             executor.finish().unwrap();
         }
-        assert!(
-            matches!(outcome.unwrap(), Outcome::NativeCommand { command, .. }
-            if command.is_some() == dead)
-        );
+        let phase = if dead && claim_directly {
+            NativeCommandPhase::Execute
+        } else {
+            NativeCommandPhase::Offered
+        };
+        assert!(matches!(
+            outcome.unwrap(),
+            Outcome::NativeCommand { command: Some(command), .. }
+                if command.identity == other_identity && command.phase == phase
+        ));
         assert_eq!(
             store.command_queue.jobs[source].result,
             dead.then_some(NativeCommandStatus::Unknown)
@@ -677,6 +675,57 @@ mod tests {
     fn unregistering_a_live_executor_keeps_other_sources_blocked() {
         abandoned_execution(false, false);
         abandoned_execution(false, true);
+    }
+
+    #[test]
+    fn overlapping_commands_keep_the_waiting_identity_until_it_can_execute() {
+        let (_root, mut store, first, first_lease, first_command) = fixture();
+        let second = CODECS.iter().find(|codec| codec.id != first).unwrap();
+        let previous = store.config().unwrap().unwrap();
+        let mut next: serde_json::Value = serde_json::from_slice(&previous).unwrap();
+        next["agents"][second.id] = serde_json::json!({"enabled": true, "options": {}});
+        store
+            .command(super::super::Command::ReplaceConfig {
+                expected: Some(String::from_utf8(previous).unwrap()),
+                next: next.to_string(),
+            })
+            .unwrap();
+        let second_lease = store.admission(second.id).unwrap().lease;
+        let pid = endpoint_pid();
+        store.register_transport(second.id, pid, 1, true).unwrap();
+        store
+            .send_command(first, first_lease, first_command)
+            .unwrap();
+        let running = offered(&mut store, first);
+        store
+            .send_command(second.id, second_lease, second.commands[0])
+            .unwrap();
+        let waiting = offered(&mut store, second.id);
+
+        claim(&mut store, &running);
+        let reply = store
+            .report_command(waiting.clone(), pid, 1, NativeCommandStatus::Claim)
+            .unwrap();
+        assert!(matches!(
+            reply,
+            Outcome::NativeCommand { command: Some(command), .. }
+                if command.identity == waiting && command.phase == NativeCommandPhase::Offered
+        ));
+        assert_eq!(offered(&mut store, second.id), waiting);
+        assert!(store.command_queue.jobs[second.id].executor.is_none());
+
+        store
+            .report_command(running.clone(), pid, 1, NativeCommandStatus::Accepted)
+            .unwrap();
+        assert_eq!(offered(&mut store, second.id), waiting);
+        claim(&mut store, &waiting);
+        let retired = store
+            .report_command(running, pid, 1, NativeCommandStatus::Claim)
+            .unwrap();
+        assert!(matches!(
+            retired,
+            Outcome::NativeCommand { command: None, .. }
+        ));
     }
 
     fn fixture() -> (tempfile::TempDir, Store, &'static str, Lease, Command) {

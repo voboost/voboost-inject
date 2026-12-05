@@ -21,6 +21,10 @@ pub(super) struct Journal {
     terminal_boot_ms: Option<u64>,
 }
 impl Journal {
+    pub(super) fn has_opened(&self) -> bool {
+        self.epoch != 0
+    }
+
     pub(super) fn next_datagram(&mut self) -> Option<(u64, u64)> {
         match self.datagrams.checked_add(1) {
             Some(sequence) => {
@@ -88,7 +92,11 @@ impl Journal {
             return;
         };
         self.seq = seq;
-        if frame.len() == 10 && frame[1] == 8 && matches!(frame[0], 0x6a | 0x73 | 0x9a) {
+        // Keep the first confirmed OFF even when the in-memory ring rotates.
+        if frame.len() == 10
+            && frame[1] == 8
+            && (matches!(frame[0], 0x6a | 0x73 | 0x9a) || frame[0] == 0x71 && frame[2] & 0x10 == 0)
+        {
             self.first_frames
                 .entry(frame[0])
                 .or_insert_with(|| (seq, self.epoch, time, hex::encode(frame)));
@@ -141,6 +149,21 @@ mod tests {
         assert_eq!(initial["seq"], "1");
         assert_eq!(page["firstTargetFrames"].as_array().unwrap().len(), 2);
     }
+    #[test]
+    fn first_warning_off_survives_overflow_and_earlier_on() {
+        let mut journal = Journal::default();
+        journal.open();
+        journal.record(&[0x71, 8, 0x10, 0, 0, 0, 0, 0, 0, 0], Some(3000));
+        journal.record(&[0x71, 8, 0, 0, 0, 0, 0, 0, 0, 0], Some(5000));
+        for _ in 0..300 {
+            journal.record(&[0x71, 8, 0, 0, 0, 0, 0, 0, 0, 0], Some(5010));
+        }
+        let page = journal.snapshot(0, "boot", "writer");
+        assert_eq!(page["gap"], true);
+        assert_eq!(page["firstTargetFrames"][0]["receiveBootMs"], "5000");
+        assert_eq!(page["firstTargetFrames"][0]["seq"], "2");
+    }
+
     #[test]
     fn repeated_frames_and_overflow_are_visible() {
         let mut j = Journal::default();

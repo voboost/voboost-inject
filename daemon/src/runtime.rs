@@ -306,6 +306,7 @@ struct DesiredDocumentState {
     generation: i64,
     ids: Vec<String>,
     admitted_endpoint: Option<(i32, u64, u64)>,
+    queued_endpoint_epoch: Option<u64>,
     restart_endpoint: Option<(i32, u64, u64)>,
     restart_removed: Vec<String>,
     retiring_state: Option<agent_log::RetiringState>,
@@ -576,6 +577,7 @@ impl DesiredDocumentState {
             generation,
             ids: Vec::new(),
             admitted_endpoint: None,
+            queued_endpoint_epoch: None,
             restart_endpoint: None,
             restart_removed: Vec::new(),
             retiring_state: None,
@@ -594,6 +596,7 @@ impl DesiredDocumentState {
             generation,
             ids,
             admitted_endpoint: None,
+            queued_endpoint_epoch: None,
             restart_endpoint: None,
             restart_removed: Vec::new(),
             retiring_state: None,
@@ -796,6 +799,7 @@ pub(crate) struct DaemonLoop {
     activation_frozen: bool,
     uninstall_frozen: bool,
     uninstall_retry_at: Option<std::time::Instant>,
+    cluster_uninstall_pending_since: Option<std::time::Instant>,
     injection_unsafe: bool,
     startup_clock_anchor: Option<crate::startup::ClockAnchor>,
     preparation: crate::startup_preparation::Preparation,
@@ -939,6 +943,31 @@ fn removal_action(
     }
 }
 
+fn preserve_cluster_uninstall_on_android_error(cluster: Result<(), String>, android: String) -> String {
+    if cluster.as_ref().err().map(String::as_str) == Some(crate::cluster_control::UNINSTALL_PENDING) {
+        // Keep the desktop request alive so the next daemon poll can advance QNX.
+        return crate::cluster_control::UNINSTALL_PENDING.into();
+    }
+    android
+}
+
+#[cfg(test)]
+#[test]
+fn android_preparation_failure_keeps_queued_cluster_removal_alive() {
+    let android = "Android inventory unavailable";
+    assert_eq!(
+        preserve_cluster_uninstall_on_android_error(
+            Err(crate::cluster_control::UNINSTALL_PENDING.into()),
+            android.into(),
+        ),
+        crate::cluster_control::UNINSTALL_PENDING,
+    );
+    assert_eq!(
+        preserve_cluster_uninstall_on_android_error(Ok(()), android.into()),
+        android,
+    );
+}
+
 impl DaemonLoop {
     #[cfg(test)]
     fn new(generation: generation::VerifiedGeneration) -> Self {
@@ -1004,6 +1033,7 @@ impl DaemonLoop {
             activation_frozen,
             uninstall_frozen: false,
             uninstall_retry_at: None,
+            cluster_uninstall_pending_since: None,
             injection_unsafe: false,
             startup_clock_anchor,
             preparation: Default::default(),
@@ -1621,7 +1651,7 @@ impl DaemonLoop {
         let desired: std::collections::HashSet<_> = plan
             .entries
             .iter()
-            .filter(|entry| entry.enabled)
+            .filter(|entry| plan.selected(entry))
             .flat_map(|entry| {
                 self.generation
                     .catalog
@@ -2306,16 +2336,7 @@ impl DaemonLoop {
             return Err(format!("desired snapshot queue rejected for {process}"));
         }
         let generation = state.generation;
-        self.pending_acks.insert(
-            process.to_string(),
-            PendingAck {
-                generation,
-                pushed_at: std::time::Instant::now(),
-                restarts: 0,
-            },
-        );
-        self.log_queued_desired_snapshot(process, fd, &document, None);
-        self.bind_settings_delivery(plan, process, fd);
+        self.record_queued_desired(plan, process, fd, generation, &document, None);
         Ok(generation)
     }
 
@@ -2355,6 +2376,27 @@ impl DaemonLoop {
             ));
         }
         let generation = state.generation;
+        self.record_queued_desired(plan, process, fd, generation, &document, Some(request_id));
+        Ok(generation)
+    }
+
+    fn record_queued_desired(
+        &mut self,
+        plan: &plan::Plan,
+        process: &str,
+        fd: i32,
+        generation: i64,
+        document: &str,
+        request_id: Option<u64>,
+    ) {
+        let epoch = self
+            .watcher
+            .tracker()
+            .downlink_identity(process, fd)
+            .map(|(_, _, epoch)| epoch);
+        if let Some(state) = self.desired_documents.get_mut(process) {
+            state.queued_endpoint_epoch = epoch;
+        }
         self.pending_acks.insert(
             process.to_string(),
             PendingAck {
@@ -2363,9 +2405,8 @@ impl DaemonLoop {
                 restarts: 0,
             },
         );
-        self.log_queued_desired_snapshot(process, fd, &document, Some(request_id));
+        self.log_queued_desired_snapshot(process, fd, document, request_id);
         self.bind_settings_delivery(plan, process, fd);
-        Ok(generation)
     }
 
     fn log_queued_desired_snapshot(
@@ -2414,13 +2455,39 @@ impl DaemonLoop {
         &mut self,
         store: &generation::GenerationStore,
     ) -> Result<PrepareUninstallOutcome, String> {
-        let canonical_path = std::path::PathBuf::from(config::plan_file());
-        let previous_canonical = plan::read_canonical_bounded(&canonical_path)
-            .map_err(|error| format!("snapshot canonical agents.json: {error}"))?;
-        let previous_plan = plan::validate(&self.generation, &previous_canonical);
-        if !previous_plan.valid {
-            return Err("canonical agents.json snapshot is invalid".to_string());
+        let cluster = crate::cluster_control::prepare_cluster_uninstall();
+        if cluster.as_ref().err().map(String::as_str) == Some(crate::cluster_control::UNINSTALL_PENDING) {
+            let pending = self
+                .cluster_uninstall_pending_since
+                .get_or_insert_with(std::time::Instant::now);
+            // Let the courier deliver the retained shutdown request before
+            // Android removes the APK. An unavailable QNX still permits local
+            // cleanup after this bounded wait, keeping its recovery inputs.
+            if pending.elapsed() < std::time::Duration::from_secs(30)
+                || crate::cluster_control::cluster_uninstall_finalizer_active()
+            {
+                return Ok(PrepareUninstallOutcome::PendingCluster);
+            }
+        } else {
+            self.cluster_uninstall_pending_since = None;
         }
+        let canonical = plan::read_canonical_bounded(std::path::Path::new(&config::plan_file()))
+            .map_err(|error| format!("snapshot canonical agents.json: {error}"))
+            .and_then(|bytes| {
+                let plan = plan::validate(&self.generation, &bytes);
+                if plan.valid {
+                    Ok(plan)
+                } else {
+                    Err("canonical agents.json snapshot is invalid".to_string())
+                }
+            });
+        let previous_plan = match canonical {
+            Ok(plan) => plan,
+            Err(error) => {
+                let result = preserve_cluster_uninstall_on_android_error(cluster, error);
+                return self.finish_uninstall_preparation(Err(result));
+            }
+        };
         // Pending Cluster removal still owns the normal courier endpoints.
         // Collect dispatched jobs even when this pass returns before normal polling.
         self.collect_injections(&previous_plan);
@@ -2436,7 +2503,9 @@ impl DaemonLoop {
         // No general in-process agent teardown: the terminal reboot removes
         // every injected agent physically. The cache-only writer drain below
         // does not disable hooks or deinitialize the implant.
-        let result = self.prepare_uninstall_inner(store);
+        let result = self.prepare_uninstall_inner(store).map_err(|error| {
+            preserve_cluster_uninstall_on_android_error(cluster, error)
+        });
         self.finish_uninstall_preparation(result)
     }
 
@@ -4727,36 +4796,42 @@ impl DaemonLoop {
             .tracker()
             .downlinks()
             .into_iter()
-            .map(|(pid, process, _epoch, fd)| ((pid, process), fd))
+            .map(|(pid, process, epoch, fd)| ((pid, process), (epoch, fd)))
             .collect::<std::collections::HashMap<_, _>>();
         for (pid, process) in tracked {
             if !self.desired_documents.contains_key(process) {
                 continue;
             }
-            match self.write_desired_document(plan, process) {
+            let updated = match self.write_desired_document(plan, process) {
+                Ok(updated) => updated,
                 Err(error) => {
                     log::debug(
                         "main",
                         &format!("live config re-push failed for {process}: {error}"),
                     );
+                    continue;
                 }
-                Ok(true) => {
-                    let Some(fd) = downlinks.get(&(*pid, process.clone())) else {
-                        log::err(
-                            "main",
-                            &format!("live config for {process} has no resident downlink"),
-                        );
-                        continue;
-                    };
-                    match self.enqueue_desired_snapshot(plan, process, *fd) {
-                        Ok(generation) => log::debug(
-                            "main",
-                            &format!("live config pushed for {process} generation={generation}"),
-                        ),
-                        Err(error) => log::err("main", &error),
-                    }
+            };
+            let Some(&(epoch, fd)) = downlinks.get(&(*pid, process.clone())) else {
+                if updated {
+                    log::debug(
+                        "main",
+                        &format!("live config for {process} awaits resident downlink"),
+                    );
                 }
-                Ok(false) => {}
+                continue;
+            };
+            // The plan may have advanced while the target was disconnected.
+            // Queue admission is separate from computing the desired generation.
+            if self.desired_documents[process].queued_endpoint_epoch == Some(epoch) {
+                continue;
+            }
+            match self.enqueue_desired_snapshot(plan, process, fd) {
+                Ok(generation) => log::debug(
+                    "main",
+                    &format!("live config pushed for {process} generation={generation}"),
+                ),
+                Err(error) => log::err("main", &error),
             }
         }
     }
@@ -5527,6 +5602,65 @@ mod parallel_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn sends_existing_desired_generation_when_the_resident_downlink_becomes_available() {
+        use std::io::BufRead;
+
+        let generation = crate::plan::test_fixtures::vehicle_fault_generation();
+        let mut plan = plan::Plan::defaults_for(&generation);
+        plan.entries
+            .iter_mut()
+            .for_each(|entry| entry.enabled = true);
+        let mut daemon = DaemonLoop::new(generation);
+        let process = "com.qinggan.systemservice";
+        let pid = 193556;
+        let tracked = [(pid, process.to_owned())];
+        daemon.write_fresh_desired_document(&plan, process).unwrap();
+        let original = daemon.desired_documents[process].generation;
+        daemon
+            .watcher
+            .tracker_mut()
+            .track(process, pid, 100, None, None)
+            .unwrap();
+
+        plan.runtime_fences
+            .insert("vehicle-drive-forced-ev".into(), "invalid FEV WAL".into());
+        daemon.push_live_config(&plan, &tracked);
+        let withdrawal = daemon.desired_documents[process].generation;
+        assert!(withdrawal > original);
+
+        let (downlink, target) = std::os::unix::net::UnixStream::pair().unwrap();
+        target
+            .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+            .unwrap();
+        daemon
+            .watcher
+            .tracker_mut()
+            .track(process, pid, 100, None, Some(downlink.into_raw_fd()))
+            .unwrap();
+        daemon.push_live_config(&plan, &tracked);
+
+        let mut target = std::io::BufReader::new(target);
+        let mut line = String::new();
+        target
+            .read_line(&mut line)
+            .expect("deliver the retained generation once the downlink appears");
+        let desired: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("D|").unwrap()).unwrap();
+        assert_eq!(desired["documentGeneration"], withdrawal);
+        assert!(desired["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["id"] != "vehicle-drive-forced-ev"));
+        target.get_ref().set_nonblocking(true).unwrap();
+        daemon.push_live_config(&plan, &tracked);
+        assert_eq!(
+            target.read_line(&mut String::new()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn fev_recovery_fence_publishes_live_removal_and_scoped_quarantine_without_restart() {

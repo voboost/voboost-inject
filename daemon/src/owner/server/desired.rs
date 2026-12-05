@@ -155,7 +155,7 @@ impl Store {
         if !input.bound() || input.boot_id != boot || !field.accepts(value) {
             return Err(invalid("invalid desired input authority"));
         }
-        let is_off = matches!(field, Field::Enabled { .. }) && value == false
+        let is_off = matches!(field, Field::Enabled { .. } | Field::Group { .. }) && value == false
             || matches!(field, Field::Option { key, .. } if key == "intent") && value == "off";
         let current = self.config().and_then(|bytes| {
             Config::decode(&bytes.ok_or_else(|| invalid("desired configuration unavailable"))?)
@@ -228,6 +228,23 @@ impl Store {
             for source in &dependencies {
                 self.begin_withdrawal(source);
             }
+            if let Field::Group { group } = field {
+                if let Ok(members) = self.group_members(|member| member == *group) {
+                    for source in members {
+                        if config
+                            .agents
+                            .get(&source)
+                            .is_some_and(|agent| agent.enabled)
+                        {
+                            if value == true {
+                                self.withdrawing.remove(&source);
+                            } else {
+                                self.begin_withdrawal(&source);
+                            }
+                        }
+                    }
+                }
+            }
             // Only a newly committed action can replace a volatile failure fence.
             // A replay of an older ON cannot grant authority after a failed OFF.
             self.desired_off_fences.remove(&field.path());
@@ -254,10 +271,21 @@ impl Store {
             self.desired_off_fences.insert(field.path());
             self.revoke_source(agent);
             self.cancel_source_commands(agent);
+        } else if let Field::Group { group } = field {
+            self.desired_off_fences.insert(field.path());
+            match self.group_members(|member| member == *group) {
+                Ok(members) => {
+                    for source in members {
+                        self.revoke_source(&source);
+                        self.cancel_source_commands(&source);
+                    }
+                }
+                Err(_) => self.revoke_native(),
+            }
         }
     }
 
-    pub(super) fn apply_desired_off_fences(&mut self) {
+    pub(super) fn apply_desired_off_fences(&mut self) -> io::Result<()> {
         for source in &self.desired_catalog_fences {
             self.native_enabled.remove(source);
         }
@@ -269,6 +297,20 @@ impl Store {
                 self.native_enabled.remove(source);
             }
         }
+        let groups: std::collections::BTreeSet<_> = self
+            .desired_off_fences
+            .iter()
+            .filter_map(|path| match Field::from_path(path) {
+                Some(Field::Group { group }) => Some(group),
+                _ => None,
+            })
+            .collect();
+        if !groups.is_empty() {
+            for source in self.group_members(|group| groups.contains(&group))? {
+                self.native_enabled.remove(&source);
+            }
+        }
+        Ok(())
     }
 }
 

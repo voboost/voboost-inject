@@ -2,6 +2,7 @@
 use super::{invalid, Store};
 use crate::generation_catalog;
 use std::io;
+use voboost_contract::desired::Group;
 
 impl Store {
     fn catalog_for_desired(&mut self) -> io::Result<voboost_contract::agent_catalog::AgentCatalog> {
@@ -18,6 +19,10 @@ impl Store {
 
     pub(super) fn normalize_desired_catalog(&mut self, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
         let current = voboost_contract::desired::Config::decode(&bytes)?;
+        if !current.groups.is_empty() {
+            // Groups change effective activation without rewriting either saved choice.
+            return Ok(bytes);
+        }
         let catalog = match self.catalog_for_desired() {
             Ok(catalog) => catalog,
             Err(_) => return Ok(bytes),
@@ -73,6 +78,25 @@ impl Store {
         Ok(normalized)
     }
 
+    pub(super) fn group_members(
+        &mut self,
+        includes: impl Fn(Group) -> bool,
+    ) -> io::Result<Vec<String>> {
+        let catalog = self.catalog_for_desired()?;
+        Ok(catalog
+            .agents
+            .into_iter()
+            .filter(|agent| {
+                matches!(
+                    agent.activation,
+                    Some(voboost_contract::agent_catalog::Activation::Checkbox { .. })
+                )
+            })
+            .filter(|agent| includes(Group::for_agent(&agent.id, agent.category.as_deref())))
+            .map(|agent| agent.id)
+            .collect())
+    }
+
     pub(super) fn desired_dependencies(&mut self, source: &str) -> io::Result<Vec<String>> {
         let catalog = self.catalog_for_desired()?;
         let mut matches = catalog.agents.iter().filter(|agent| agent.id == source);
@@ -111,7 +135,7 @@ impl Store {
         };
         let explicit: Vec<_> = agents
             .iter()
-            .filter(|(source, value)| value["enabled"] == true && revision(source) > 0)
+            .filter(|(source, _)| self.native_configured.contains(*source) && revision(source) > 0)
             .map(|(source, _)| source.clone())
             .collect();
         self.desired_catalog_fences.clear();
@@ -119,7 +143,7 @@ impl Store {
             match self.desired_dependencies(&source) {
                 Ok(dependencies) => {
                     for dependency in dependencies {
-                        if config["agents"][&dependency]["enabled"] != true {
+                        if !self.native_configured.contains(&dependency) {
                             continue;
                         }
                         let blocked = if revision(&source) > revision(&dependency) {

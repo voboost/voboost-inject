@@ -167,7 +167,7 @@ pub(super) fn startup_product_recovery_disposition(
 ) -> StartupProductRecoveryDisposition {
     match recovery {
         Ok(Some(Admission::RebootRequired)) => StartupProductRecoveryDisposition::RebootRequired,
-        Err(_) => StartupProductRecoveryDisposition::ProductDegraded,
+        Ok(Some(Admission::Pending)) | Err(_) => StartupProductRecoveryDisposition::ProductDegraded,
         Ok(_) => StartupProductRecoveryDisposition::Continue,
     }
 }
@@ -1048,6 +1048,14 @@ mod reboot_tests {
         assert_eq!(
             startup_product_recovery_disposition(&Ok(Some(Admission::Accepted))),
             StartupProductRecoveryDisposition::Continue
+        );
+    }
+
+    #[test]
+    fn pending_product_activation_keeps_recovery_authority_at_startup() {
+        assert_eq!(
+            startup_product_recovery_disposition(&Ok(Some(Admission::Pending))),
+            StartupProductRecoveryDisposition::ProductDegraded
         );
     }
 

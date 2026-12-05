@@ -166,8 +166,12 @@ pub enum Event {
         source: &'static str,
         result: Result<crate::native_api::Progress, crate::native_api::Failure>,
     },
+    ReceiverSubscribed,
     ReceiverAvailable,
-    ReceiverUnavailable(String),
+    ReceiverUnavailable {
+        reason: String,
+        expected: bool,
+    },
     Sample {
         source: &'static str,
         key: &'static str,
@@ -189,7 +193,7 @@ pub struct Runtime {
     samples: BTreeMap<&'static str, BTreeMap<&'static str, Sample>>,
     retry_at: Instant,
     available: bool,
-    last_error: Option<String>,
+    last_error: Option<(String, bool)>,
     controllers: BTreeMap<&'static str, Box<dyn crate::native_api::Agent>>,
     electric_action_key: Option<voboost_contract::desired::Input>,
     electric_action_result: Option<voboost_contract::runtime_owner::ElectricClickStatus>,
@@ -206,7 +210,8 @@ pub struct Runtime {
     power_observed: bool,
     wake_pending: bool,
     discard_rx: bool,
-    feedback_after_ms: Option<u64>,
+    drain_feedback: BTreeSet<&'static str>,
+    feedback_after_ms: BTreeMap<&'static str, u64>,
     started_at: Instant,
     inputs: Option<inputs::Inputs>,
     inputs_retry_at: Instant,
@@ -250,7 +255,8 @@ impl Default for Runtime {
             power_observed: false,
             wake_pending: false,
             discard_rx: false,
-            feedback_after_ms: None,
+            drain_feedback: BTreeSet::new(),
+            feedback_after_ms: BTreeMap::new(),
             started_at: Instant::now(),
             inputs: None,
             inputs_retry_at: Instant::now(),
@@ -361,17 +367,27 @@ impl Runtime {
         self.samples.get(source)?.get(key)
     }
 
+    fn invalidate_feedback(&mut self, source: &'static str) {
+        self.samples.remove(source);
+        self.drain_feedback.insert(source);
+        self.feedback_after_ms
+            .insert(source, clock::Stamp::now().boot_ms.unwrap_or(u64::MAX));
+    }
+
     /// Drain at most 32 datagrams per poll until EAGAIN. Only later telemetry
     /// can satisfy a new PW challenge; buffered pre-challenge frames cannot.
     pub(super) fn begin_pw_readback(&mut self) {
-        self.samples.remove("vehicle-drive-pedestrian-warning");
-        self.discard_rx = true;
+        self.invalidate_feedback("vehicle-drive-pedestrian-warning");
     }
 
     /// Only passive kernel feedback from the currently powered, compatible source.
     pub(super) fn pw_sample(&self) -> Option<(u64, i32)> {
         self.pw_source_epoch()?;
-        if self.discard_rx {
+        if self.discard_rx
+            || self
+                .drain_feedback
+                .contains("vehicle-drive-pedestrian-warning")
+        {
             return None;
         }
         let sample = self.sample("vehicle-drive-pedestrian-warning", "HUM_VSP_FUNCTION_SW")?;
@@ -442,11 +458,8 @@ impl Runtime {
                 });
             }
         }
-        if let Some(sender) = self.sender.as_mut() {
-            if sender.poll() {
-                self.samples.clear();
-                self.discard_rx = true;
-            }
+        if let Some(source) = self.sender.as_mut().and_then(transmit::Sender::poll) {
+            self.invalidate_feedback(source);
         }
 
         if self
@@ -469,7 +482,8 @@ impl Runtime {
                 self.transmit_error = None;
             }
         }
-        if !self.wants_receiver(clock::Stamp::now().boot_ms) {
+        let boot_ms = clock::Stamp::now().boot_ms;
+        if !self.wants_receiver(boot_ms) {
             self.close_receiver();
             return events;
         }
@@ -481,9 +495,10 @@ impl Runtime {
                 Ok(receiver) => {
                     self.receiver = Some(receiver);
                     self.rx.open();
+                    events.push(Event::ReceiverSubscribed);
                 }
                 Err(error) => {
-                    self.fail(error, &mut events);
+                    self.fail_open(error, boot_ms, &mut events);
                     return events;
                 }
             }
@@ -517,7 +532,7 @@ impl Runtime {
                     if !reset && self.resume_after_queue_reset(&error, &mut events) {
                         reset = true;
                     } else {
-                        self.fail(error, &mut events);
+                        self.fail(error.to_string(), &mut events);
                         break;
                     }
                 }
@@ -580,12 +595,19 @@ impl Runtime {
             self.rx.record(frame, boot_ms);
         }
         match frame {
-            Some(frame) if !self.discard_rx => self.record(frame, events),
+            Some(frame) if !self.discard_rx => {
+                if self.record(frame, events) {
+                    self.rx.discard();
+                }
+            }
             Some(frame) => {
                 self.rx.discard();
                 self.record_power(frame);
             }
-            None => self.discard_rx = false,
+            None => {
+                self.discard_rx = false;
+                self.drain_feedback.clear();
+            }
         }
     }
 
@@ -614,8 +636,9 @@ impl Runtime {
         self.power_observed = true;
     }
 
-    fn record(&mut self, frame: &[u8], events: &mut Vec<Event>) {
+    fn record(&mut self, frame: &[u8], events: &mut Vec<Event>) -> bool {
         self.record_power(frame);
+        let mut discarded = false;
         if !self.available {
             self.available = true;
             self.last_error = None;
@@ -626,6 +649,10 @@ impl Runtime {
                 continue;
             }
             if let Some((key, value)) = (codec.feedback)(frame) {
+                if self.drain_feedback.contains(codec.id) {
+                    discarded = true;
+                    continue;
+                }
                 let samples = self.samples.entry(codec.id).or_default();
                 let changed = samples.get(key).is_none_or(|old| old.value != value);
                 samples.insert(
@@ -644,6 +671,7 @@ impl Runtime {
                 }
             }
         }
+        discarded
     }
 
     fn resume_after_queue_reset(
@@ -656,27 +684,50 @@ impl Runtime {
         }
         // A queue reset invalidates old samples, but recvmsg can still deliver the
         // following ACC frame on this socket. A reset alone is not a power edge.
-        self.invalidate_receiver(error, events);
+        self.invalidate_receiver();
+        self.report_receiver_unavailable(error.to_string(), false, events);
         self.rx.open();
         self.discard_rx = true;
         true
     }
 
-    fn fail(&mut self, error: std::io::Error, events: &mut Vec<Event>) {
+    fn fail_open(&mut self, error: can::OpenError, boot_ms: Option<u64>, events: &mut Vec<Event>) {
+        if !self.rx.has_opened() && boot_ms.is_some_and(|time| time < 5_000) && error.pending() {
+            // No active observation has been lost while waiting for the first subscription.
+            self.report_receiver_unavailable(error.to_string(), true, events);
+            self.retry_at = Instant::now() + Duration::from_millis(100);
+        } else {
+            self.fail(error.to_string(), events);
+        }
+    }
+
+    fn fail(&mut self, reason: String, events: &mut Vec<Event>) {
         self.receiver = None;
-        self.invalidate_receiver(&error, events);
+        self.invalidate_receiver();
+        self.report_receiver_unavailable(reason, false, events);
         self.retry_at = Instant::now() + Duration::from_secs(5);
     }
 
-    fn invalidate_receiver(&mut self, error: &std::io::Error, events: &mut Vec<Event>) {
+    fn invalidate_receiver(&mut self) {
         self.rx.fail();
         self.power_observed = false;
         self.samples.clear();
         self.available = false;
-        let reason = error.to_string();
-        if self.last_error.as_ref() != Some(&reason) {
-            events.push(Event::ReceiverUnavailable(reason.clone()));
-            self.last_error = Some(reason);
+    }
+
+    fn report_receiver_unavailable(
+        &mut self,
+        reason: String,
+        expected: bool,
+        events: &mut Vec<Event>,
+    ) {
+        let failure = (reason, expected);
+        if self.last_error.as_ref() != Some(&failure) {
+            events.push(Event::ReceiverUnavailable {
+                reason: failure.0.clone(),
+                expected,
+            });
+            self.last_error = Some(failure);
         }
     }
 }
@@ -720,7 +771,7 @@ mod tests {
         assert_eq!(snapshot["unsupportedDatagrams"], "6");
         assert!(!events
             .iter()
-            .any(|event| matches!(event, Event::ReceiverUnavailable(_))));
+            .any(|event| matches!(event, Event::ReceiverUnavailable { .. })));
     }
 
     #[test]
@@ -802,7 +853,8 @@ mod tests {
             runtime.receive_frame(Some(&disabled), &mut events);
         }
         assert!(runtime.sample(SOURCE, "HUM_VSP_FUNCTION_SW").is_none());
-        assert!(runtime.discard_rx);
+        assert!(runtime.drain_feedback.contains(SOURCE));
+        assert!(!runtime.discard_rx);
         runtime.receive_frame(None, &mut events);
         runtime.receive_frame(Some(&accepted_command), &mut events);
         assert!(runtime.sample(SOURCE, "HUM_VSP_FUNCTION_SW").is_none());
@@ -826,6 +878,46 @@ mod tests {
         runtime.receive_frame(Some(&off), &mut events);
         assert_eq!(runtime.power, Some(false));
     }
+    #[test]
+    fn source_drain_keeps_fresh_feedback_for_the_other_agent() {
+        const FORCED_EV: &str = "vehicle-drive-forced-ev";
+        const PEDESTRIAN_WARNING: &str = "vehicle-drive-pedestrian-warning";
+        let mut runtime = runtime();
+        runtime.configure(&BTreeSet::from([
+            FORCED_EV.into(),
+            PEDESTRIAN_WARNING.into(),
+        ]));
+        runtime.power = Some(true);
+        runtime.power_observed = true;
+        let mut events = Vec::new();
+        let forced = [0x9a, 8, 0, 0, 0, 0, 0, 0, 16, 0];
+        let warning_disabled = [0x71, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        runtime.invalidate_feedback(PEDESTRIAN_WARNING);
+        runtime.receive_frame(Some(&warning_disabled), &mut events);
+        runtime.receive_frame(Some(&forced), &mut events);
+        assert!(runtime
+            .sample(PEDESTRIAN_WARNING, "HUM_VSP_FUNCTION_SW")
+            .is_none());
+        assert_eq!(
+            runtime.sample(FORCED_EV, "IVI_SOC_MODESET").unwrap().value,
+            5
+        );
+
+        runtime.receive_frame(None, &mut events);
+        runtime.invalidate_feedback(FORCED_EV);
+        runtime.receive_frame(Some(&forced), &mut events);
+        runtime.receive_frame(Some(&warning_disabled), &mut events);
+        assert!(runtime.sample(FORCED_EV, "IVI_SOC_MODESET").is_none());
+        assert_eq!(
+            runtime
+                .sample(PEDESTRIAN_WARNING, "HUM_VSP_FUNCTION_SW")
+                .unwrap()
+                .value,
+            1
+        );
+    }
+
     fn runtime() -> Runtime {
         let mut instance = Runtime::default();
         let properties = BTreeMap::from([
@@ -969,14 +1061,76 @@ mod tests {
         );
         let mut events = Vec::new();
         for _ in 0..3 {
-            runtime.fail(
-                std::io::Error::new(std::io::ErrorKind::Unsupported, "not ready"),
-                &mut events,
-            );
+            runtime.fail("not ready".into(), &mut events);
         }
         assert!(runtime.sample("fixture", "signal").is_none());
         assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], Event::ReceiverUnavailable(reason) if reason == "not ready"));
+        assert!(
+            matches!(&events[0], Event::ReceiverUnavailable { reason, expected: false } if reason == "not ready")
+        );
+    }
+
+    #[test]
+    fn can_open_retries_only_early_endpoint_readiness_at_the_fast_rate() {
+        let mut runtime = runtime();
+        let mut events = Vec::new();
+        let missing = || {
+            can::OpenError(
+                "device probe",
+                std::io::Error::from_raw_os_error(libc::ENOENT),
+            )
+        };
+        let start = Instant::now();
+        runtime.fail_open(missing(), Some(2400), &mut events);
+        assert!(runtime.retry_at >= start + Duration::from_millis(100));
+        assert!(runtime.retry_at <= Instant::now() + Duration::from_millis(100));
+        runtime.fail_open(missing(), Some(2500), &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(runtime.rx_snapshot(0, "boot", "writer")["errors"], "0");
+        let now = Instant::now();
+        runtime.fail_open(missing(), Some(5000), &mut events);
+        assert!(runtime.retry_at >= now + Duration::from_secs(5));
+        assert!(matches!(
+            &events[..],
+            [
+                Event::ReceiverUnavailable { expected: true, .. },
+                Event::ReceiverUnavailable {
+                    expected: false,
+                    ..
+                }
+            ]
+        ));
+        let denied = can::OpenError(
+            "bind multicast",
+            std::io::Error::from_raw_os_error(libc::EACCES),
+        );
+        let now = Instant::now();
+        runtime.fail_open(denied, Some(2400), &mut events);
+        assert!(runtime.retry_at >= now + Duration::from_secs(5));
+        assert!(
+            matches!(events.last(), Some(Event::ReceiverUnavailable { reason, expected: false }) if reason.starts_with("bind multicast:"))
+        );
+    }
+
+    #[test]
+    fn losing_can_after_subscription_counts_even_within_the_first_five_seconds() {
+        let mut runtime = runtime();
+        let mut events = Vec::new();
+        runtime.rx.open();
+        runtime.close_receiver();
+        let missing = can::OpenError(
+            "device probe",
+            std::io::Error::from_raw_os_error(libc::ENOENT),
+        );
+        runtime.fail_open(missing, Some(2600), &mut events);
+        assert_eq!(runtime.rx_snapshot(0, "boot", "writer")["errors"], "1");
+        assert!(matches!(
+            &events[..],
+            [Event::ReceiverUnavailable {
+                expected: false,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -1007,7 +1161,7 @@ mod tests {
         runtime.record(&acc, &mut events);
         assert_eq!(runtime.activated, 1);
         assert!(runtime.power_observed);
-        runtime.fail(std::io::Error::other("disconnected"), &mut events);
+        runtime.fail("disconnected".into(), &mut events);
         assert!(!runtime.power_observed);
         runtime.record(&[0x9a, 8, 0, 0, 0, 0, 0, 0, 16, 0], &mut events);
         assert!(!runtime.power_observed);

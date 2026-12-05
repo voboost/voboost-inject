@@ -17,6 +17,10 @@ mod bootstrap_worker;
 pub mod canonical_log;
 pub mod catalog;
 pub mod cluster_control;
+mod cluster_install;
+mod cluster_transport;
+mod cluster_update;
+#[cfg(test)]
 #[path = "../../uninstall/src/cluster_recovery.rs"]
 mod cluster_recovery_snapshot;
 pub mod config;
@@ -411,16 +415,21 @@ fn main() {
             return;
         }
         lifecycle::StartupProductRecoveryDisposition::ProductDegraded => {
-            let error = product_recovery
-                .expect_err("product degraded startup disposition requires an error");
-            log::err(
-                "main",
-                &format!("product update activation recovery failed: {error}"),
-            );
+            if let Err(error) = product_recovery {
+                log::err(
+                    "main",
+                    &format!("product update activation recovery failed: {error}"),
+                );
+            } else {
+                log::info("main", "waiting for pending product activation");
+            }
             write_degraded_status();
             lifecycle::run_product_recovery_degraded_loop();
             return;
         }
+    }
+    if let Err(error) = cluster_install::start() {
+        log::err("cluster.install", &error);
     }
     let generation_store = generation::GenerationStore::production();
     match wait_for_installer_owned_handoff() {

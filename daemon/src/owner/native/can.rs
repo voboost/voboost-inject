@@ -65,17 +65,34 @@ pub(super) struct Receiver {
     receive_buffer_bytes: libc::c_int,
 }
 
+#[derive(Debug)]
+pub(super) struct OpenError(pub(super) &'static str, pub(super) io::Error);
+
+impl OpenError {
+    pub(super) fn pending(&self) -> bool {
+        matches!(
+            self.1.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) || matches!(
+            self.1.raw_os_error(),
+            Some(libc::ENODEV | libc::ENXIO | libc::EPROTONOSUPPORT)
+        )
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
+    }
+}
+
 impl Receiver {
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    pub(super) fn open() -> io::Result<Self> {
-        fn at(stage: &str, error: io::Error) -> io::Error {
-            io::Error::new(error.kind(), format!("{stage}: {error}"))
-        }
-
+    pub(super) fn open() -> Result<Self, OpenError> {
         use std::os::fd::FromRawFd;
         // Protocol21 alone may be a standard Linux crypto endpoint on another kernel.
         require_device(std::path::Path::new("/dev/cis_can"))
-            .map_err(|error| at("probe /dev/cis_can", error))?;
+            .map_err(|error| OpenError("probe /dev/cis_can", error))?;
         let descriptor = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
@@ -84,7 +101,7 @@ impl Receiver {
             )
         };
         if descriptor < 0 {
-            return Err(at(
+            return Err(OpenError(
                 "socket(AF_NETLINK, protocol 21)",
                 io::Error::last_os_error(),
             ));
@@ -101,7 +118,10 @@ impl Receiver {
             )
         } != 0
         {
-            return Err(at("setsockopt(CAN SO_RCVBUF)", io::Error::last_os_error()));
+            return Err(OpenError(
+                "setsockopt(CAN SO_RCVBUF)",
+                io::Error::last_os_error(),
+            ));
         }
         let mut receive_buffer_bytes: libc::c_int = 0;
         let mut option_bytes = std::mem::size_of_val(&receive_buffer_bytes) as libc::socklen_t;
@@ -115,14 +135,20 @@ impl Receiver {
             )
         } != 0
         {
-            return Err(at("getsockopt(CAN SO_RCVBUF)", io::Error::last_os_error()));
+            return Err(OpenError(
+                "getsockopt(CAN SO_RCVBUF)",
+                io::Error::last_os_error(),
+            ));
         }
         if option_bytes as usize != std::mem::size_of_val(&receive_buffer_bytes)
             || receive_buffer_bytes <= 0
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid CAN receive buffer size",
+            return Err(OpenError(
+                "getsockopt(CAN SO_RCVBUF)",
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid CAN receive buffer size",
+                ),
             ));
         }
         let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -137,7 +163,7 @@ impl Receiver {
             )
         };
         if status < 0 {
-            return Err(at(
+            return Err(OpenError(
                 "bind(CAN multicast group 1)",
                 io::Error::last_os_error(),
             ));
@@ -150,10 +176,10 @@ impl Receiver {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    pub(super) fn open() -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "OEM CAN requires Linux netlink",
+    pub(super) fn open() -> Result<Self, OpenError> {
+        Err(OpenError(
+            "open CAN receiver",
+            io::Error::new(io::ErrorKind::Unsupported, "OEM CAN requires Linux netlink"),
         ))
     }
 

@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(test)]
 use voboost_contract::cluster_wire::Transport;
 use voboost_contract::{
@@ -28,7 +28,7 @@ use voboost_contract::{
     domain_catalog::{Catalog, Domain},
 };
 pub use voboost_shared::cluster_mailbox::Provision;
-use voboost_shared::cluster_mailbox::{Lease, Pending, State, INITIAL_MAILBOX};
+use voboost_shared::cluster_mailbox::{INITIAL_MAILBOX, Lease, Pending, State};
 
 const STATE_FILE: &str = "mailbox.json";
 const PROVISION_FILE: &str = "provision.json";
@@ -42,7 +42,7 @@ pub(crate) const UNINSTALL_FAILED: &str = "Cluster removal preparation failed: "
 
 enum FinalizationEvent {
     Progress(String),
-    Finished(Result<Vec<u8>>),
+    Finished(std::result::Result<Vec<u8>, uninstall_finalize::Failure>),
 }
 
 struct FinalizationJob {
@@ -50,6 +50,7 @@ struct FinalizationJob {
     events: std::sync::mpsc::Receiver<FinalizationEvent>,
     terminal: bool,
     failure: Option<String>,
+    retry_at: Option<Instant>,
     request_nonce: Option<String>,
     receipt: Option<Vec<u8>>,
 }
@@ -68,6 +69,7 @@ fn import_worker_receipt(
 #[derive(Default)]
 struct FinalizationGate {
     job: Option<FinalizationJob>,
+    last_transport_error: Option<String>,
 }
 
 impl FinalizationGate {
@@ -97,8 +99,21 @@ impl FinalizationGate {
         false
     }
 
-    fn poll(&mut self, transaction: &str, export: Vec<u8>, nonce: Option<&str>) -> Result<()> {
+    fn poll(
+        &mut self,
+        transaction: &str,
+        export: Vec<u8>,
+        nonce: Option<&str>,
+        lease: Option<&crate::operation_contract::OperationLease>,
+    ) -> Result<()> {
+        let import_receipt =
+            |bytes: &[u8]| uninstall_bridge::import_verified_bytes_production(bytes, lease);
         self.retry_publication(transaction, nonce);
+        if self.job.as_ref().is_some_and(|job| {
+            job.transaction == transaction && job.retry_at.is_some_and(|at| Instant::now() >= at)
+        }) {
+            self.job = None;
+        }
         if let Some(job) = &mut self.job {
             if job.transaction != transaction {
                 return Err("another retained Cluster finalization owns the worker".into());
@@ -108,7 +123,7 @@ impl FinalizationGate {
                     return Err(format!("{UNINSTALL_FAILED}{error}"));
                 }
                 if job.receipt.is_some() {
-                    import_worker_receipt(job, uninstall_bridge::import_verified_bytes_production)?;
+                    import_worker_receipt(job, import_receipt)?;
                     crate::uninstall::record_cluster_progress(
                         "cluster-restored",
                         "signed native absence verified",
@@ -119,7 +134,10 @@ impl FinalizationGate {
             while let Ok(event) = job.events.try_recv() {
                 match event {
                     FinalizationEvent::Progress(reason) => {
-                        crate::uninstall::record_cluster_progress("cluster-removing", &reason);
+                        if reason != "cluster-remove-submit" || self.last_transport_error.is_none()
+                        {
+                            crate::uninstall::record_cluster_progress("cluster-removing", &reason);
+                        }
                     }
                     FinalizationEvent::Finished(result) => {
                         job.terminal = true;
@@ -128,16 +146,23 @@ impl FinalizationGate {
                                 // The worker returns only after native finish ACK. Recheck
                                 // retained authority on this thread before publication.
                                 job.receipt = Some(bytes);
-                                import_worker_receipt(
-                                    job,
-                                    uninstall_bridge::import_verified_bytes_production,
-                                )?;
+                                import_worker_receipt(job, import_receipt)?;
                                 crate::uninstall::record_cluster_progress(
                                     "cluster-restored",
                                     "signed native absence verified",
                                 );
                             }
-                            Err(error) => {
+                            Err(uninstall_finalize::Failure::Transport(error)) => {
+                                job.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                                if self.last_transport_error.as_deref() != Some(error.as_str()) {
+                                    crate::uninstall::record_cluster_progress(
+                                        "cluster-waiting",
+                                        &error,
+                                    );
+                                    self.last_transport_error = Some(error);
+                                }
+                            }
+                            Err(uninstall_finalize::Failure::Rejected(error)) => {
                                 job.failure = Some(error.clone());
                                 crate::uninstall::record_cluster_progress("cluster-failed", &error);
                                 crate::log::err(
@@ -171,6 +196,7 @@ impl FinalizationGate {
             events,
             terminal: false,
             failure: None,
+            retry_at: None,
             request_nonce: nonce.map(str::to_owned),
             receipt: None,
         });
@@ -187,7 +213,7 @@ pub(crate) fn retry_failed_uninstall() -> Result<bool> {
     let transaction = value["request"]["transactionId"]
         .as_str()
         .ok_or("Cluster retry lacks retained transaction")?;
-    if value["state"] != "restored" {
+    if !matches!(value["state"].as_str(), Some("pending" | "restored")) {
         return Ok(false);
     }
     Ok(UNINSTALL_WORKER
@@ -197,21 +223,23 @@ pub(crate) fn retry_failed_uninstall() -> Result<bool> {
         .retry_failed(transaction))
 }
 
-fn continue_uninstall_finalization() -> Result<()> {
+fn continue_uninstall_finalization(
+    lease: Option<&crate::operation_contract::OperationLease>,
+) -> Result<()> {
     let nonce = crate::uninstall::desktop_request_nonce()?;
     let export = uninstall_bridge::export_device_production()?;
     let value: serde_json::Value = serde_json::from_slice(&export).map_err(|e| e.to_string())?;
-    if value["state"] != "restored" {
+    if !matches!(value["state"].as_str(), Some("pending" | "restored")) {
         return Ok(());
     }
     let transaction = value["request"]["transactionId"]
         .as_str()
-        .ok_or("restored Cluster request lacks transaction")?;
+        .ok_or("Cluster removal lacks transaction")?;
     UNINSTALL_WORKER
         .get_or_init(|| Mutex::new(FinalizationGate::default()))
         .lock()
         .map_err(|_| "Cluster worker gate poisoned")?
-        .poll(transaction, export.clone(), nonce.as_deref())
+        .poll(transaction, export, nonce.as_deref(), lease)
 }
 
 #[cfg(test)]
@@ -227,9 +255,11 @@ mod finalization_worker_gate_tests {
                     events,
                     terminal,
                     failure: None,
+                    retry_at: None,
                     request_nonce: None,
                     receipt: None,
                 }),
+                last_transport_error: None,
             },
             sender,
         )
@@ -239,8 +269,13 @@ mod finalization_worker_gate_tests {
     fn pending_worker_is_not_replaced_by_repeated_poll() {
         let (mut gate, _sender) = gate(false);
         for _ in 0..5 {
-            gate.poll("retained-tx", b"not a second worker input".to_vec(), None)
-                .unwrap();
+            gate.poll(
+                "retained-tx",
+                b"not a second worker input".to_vec(),
+                None,
+                None,
+            )
+            .unwrap();
         }
         assert!(!gate.job.as_ref().unwrap().terminal);
     }
@@ -248,8 +283,29 @@ mod finalization_worker_gate_tests {
     #[test]
     fn completed_or_failed_worker_is_not_automatically_restarted() {
         let (mut gate, _sender) = gate(true);
-        gate.poll("retained-tx", vec![], None).unwrap();
+        gate.poll("retained-tx", vec![], None, None).unwrap();
         assert!(gate.job.as_ref().unwrap().terminal);
+    }
+
+    #[test]
+    fn transport_loss_keeps_the_same_request_scheduled_without_a_second_worker() {
+        let (mut gate, sender) = gate(false);
+        sender
+            .send(FinalizationEvent::Finished(Err(
+                uninstall_finalize::Failure::Transport("not reachable".into()),
+            )))
+            .ok()
+            .unwrap();
+        gate.poll("retained-tx", vec![], None, None).unwrap();
+        let retry_at = gate.job.as_ref().unwrap().retry_at.unwrap();
+        assert!(retry_at > Instant::now());
+        for _ in 0..3 {
+            gate.poll("retained-tx", vec![], None, None).unwrap();
+            let job = gate.job.as_ref().unwrap();
+            assert!(job.failure.is_none());
+            assert_eq!(job.retry_at, Some(retry_at));
+        }
+        assert!(gate.poll("another-tx", vec![], None, None).is_err());
     }
 
     #[test]
@@ -258,7 +314,7 @@ mod finalization_worker_gate_tests {
         gate.job.as_mut().unwrap().failure = Some("local receipt unavailable".into());
         for _ in 0..3 {
             assert_eq!(
-                gate.poll("retained-tx", vec![], None).unwrap_err(),
+                gate.poll("retained-tx", vec![], None, None).unwrap_err(),
                 format!("{UNINSTALL_FAILED}local receipt unavailable")
             );
             assert!(gate.job.as_ref().unwrap().terminal);
@@ -285,7 +341,7 @@ mod finalization_worker_gate_tests {
     #[test]
     fn another_transaction_cannot_replace_retained_worker() {
         let (mut gate, _sender) = gate(false);
-        assert!(gate.poll("different-tx", vec![], None).is_err());
+        assert!(gate.poll("different-tx", vec![], None, None).is_err());
         assert_eq!(gate.job.unwrap().transaction, "retained-tx");
     }
 
@@ -345,7 +401,7 @@ fn raw32(text: &str) -> Result<[u8; 32]> {
         .try_into()
         .map_err(|_| "device public key must be raw32".into())
 }
-fn random_id() -> Result<String> {
+pub(super) fn random_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -506,6 +562,19 @@ pub struct Handoff {
     pub response: LocalResponse,
     pub descriptors: Vec<File>,
 }
+impl Handoff {
+    fn take(request_id: &str, result: TakeResult) -> Self {
+        Self {
+            response: LocalResponse::Take {
+                protocol_version: 1,
+                request_id: request_id.into(),
+                result,
+            },
+            descriptors: Vec::new(),
+        }
+    }
+}
+
 pub struct Store {
     path: PathBuf,
     owner: u32,
@@ -518,6 +587,10 @@ impl Store {
             owner: 0,
             epoch: None,
         }
+    }
+
+    pub(super) fn update_pairing(&self) -> Result<Option<(Provision, SigningKey)>> {
+        self.provision(&self.directory()?)
     }
     #[cfg(test)]
     fn at(path: &Path) -> Self {
@@ -611,6 +684,24 @@ impl Store {
             };
             value.snapshot_revision = bump(value.snapshot_revision)?;
             self.persist(dir, &value)?;
+        }
+        if let (DeliveryState::Idle, Some(refresh)) = (
+            &value.delivery_state,
+            value
+                .pending
+                .as_ref()
+                .filter(|pending| pending.request.kind == RequestKind::Observe),
+        ) {
+            let now = monotonic_ms()?;
+            if !refresh
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.boot_id == value.android_boot_id && now < lease.until_ms)
+            {
+                value.delivery_state = DeliveryState::Pending;
+                value.snapshot_revision = bump(value.snapshot_revision)?;
+                self.persist(dir, &value)?;
+            }
         }
         // Provision may have committed immediately before a crash. Complete the
         // setup transition under the same mailbox lock without changing intent.
@@ -1071,17 +1162,19 @@ impl Store {
         state.delivery_state = DeliveryState::Pending;
         self.persist(dir, state)
     }
-    pub fn take(
+    #[cfg(test)]
+    fn take(
         &self,
         request_id: &str,
         artifacts: impl FnMut() -> Result<(String, Vec<(WireFile, File)>)>,
     ) -> Result<Handoff> {
-        self.take_inner(request_id, false, artifacts)
+        self.take_inner(request_id, false, true, artifacts)
     }
     fn take_inner(
         &self,
         request_id: &str,
         uninstall_only: bool,
+        allow_uninstall: bool,
         mut artifacts: impl FnMut() -> Result<(String, Vec<(WireFile, File)>)>,
     ) -> Result<Handoff> {
         if !voboost_contract::release::lower_hash(request_id) {
@@ -1091,14 +1184,7 @@ impl Store {
         let _lock = dir
             .lock_transaction(Duration::from_millis(20))
             .map_err(|e| e.to_string())?;
-        let empty = |result| Handoff {
-            response: LocalResponse::Take {
-                protocol_version: 1,
-                request_id: request_id.into(),
-                result,
-            },
-            descriptors: Vec::new(),
-        };
+        let empty = |result| Handoff::take(request_id, result);
         let Some(mut state) = self.load(&dir)? else {
             return Ok(empty(TakeResult::Empty {}));
         };
@@ -1117,6 +1203,9 @@ impl Store {
                 .ok_or("committed Cluster uninstall request missing")?;
             if encode(request)? != encode(&pending.request)? {
                 return Err("committed Cluster uninstall request differs".into());
+            }
+            if !allow_uninstall {
+                return Ok(empty(TakeResult::Empty {}));
             }
         } else if retained
             .as_ref()
@@ -1236,9 +1325,10 @@ impl Store {
         {
             return Err("paired transport credentials identity mismatch".into());
         }
-        let mut descriptors = vec![dir
-            .open_trusted_file(REQUEST_FILE, pending.files[0].size, 0o600)
-            .map_err(|e| e.to_string())?];
+        let mut descriptors = vec![
+            dir.open_trusted_file(REQUEST_FILE, pending.files[0].size, 0o600)
+                .map_err(|e| e.to_string())?,
+        ];
         descriptors.extend(payloads.into_iter().map(|(_, fd)| fd));
         descriptors.push(
             dir.open_trusted_file(CREDENTIAL_FILE, credentials.len() as u64, 0o600)
@@ -1288,11 +1378,45 @@ impl Store {
             return Err("outbox descriptor closure mismatch".into());
         }
         pending.lease = Some(lease);
-        state.delivery_state = DeliveryState::Pending;
-        state.snapshot_revision = bump(state.snapshot_revision)?;
+        if pending.request.kind != RequestKind::Observe
+            || !matches!(state.delivery_state, DeliveryState::Idle)
+        {
+            state.delivery_state = DeliveryState::Pending;
+            state.snapshot_revision = bump(state.snapshot_revision)?;
+        }
         self.persist(&dir, &state)?;
         Ok(empty(result).with_descriptors(descriptors))
     }
+    pub(crate) fn release_undelivered(&self, lease_id: &str, transaction_id: &str) -> Result<()> {
+        let dir = self.directory()?;
+        let _lock = dir
+            .lock_transaction(Duration::from_millis(20))
+            .map_err(|e| e.to_string())?;
+        let Some(mut state) = self.load(&dir)? else {
+            return Ok(());
+        };
+        let Some(pending) = state.pending.as_mut() else {
+            return Ok(());
+        };
+        if pending.request.transaction_id != transaction_id
+            || !pending
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.id == lease_id && lease.boot_id == state.android_boot_id)
+        {
+            return Ok(());
+        }
+        if pending.request.kind == RequestKind::Observe
+            && matches!(state.delivery_state, DeliveryState::Idle)
+        {
+            // This refresh never reached the courier. The earlier signed observation is still valid.
+            state.pending = None;
+        } else {
+            pending.lease = None;
+        }
+        self.persist(&dir, &state)
+    }
+
     pub fn result(&self, request: &LocalRequest, receipt: Option<&File>) -> Result<LocalResponse> {
         let LocalRequest::Result {
             request_id,
@@ -1416,14 +1540,27 @@ impl Handoff {
 fn read_receipt(file: &File, identity: &BlobIdentity) -> Result<Vec<u8>> {
     identity.validate()?;
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!(
+            "cannot inspect receipt descriptor flags: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if flags & libc::O_ACCMODE != libc::O_RDONLY {
+        return Err("receipt descriptor is not readonly".into());
+    }
     let before = file.metadata().map_err(|e| e.to_string())?;
-    if flags < 0
-        || flags & libc::O_ACCMODE != libc::O_RDONLY
-        || !before.is_file()
-        || before.nlink() != 1
-        || before.len() != identity.size
-    {
-        return Err("receipt descriptor is not bounded readonly regular file".into());
+    if !before.is_file() {
+        return Err("receipt descriptor is not a regular file".into());
+    }
+    if before.nlink() != 1 {
+        return Err(format!(
+            "receipt descriptor has {} links, expected one",
+            before.nlink()
+        ));
+    }
+    if before.len() != identity.size {
+        return Err("receipt descriptor size differs from declared size".into());
     }
     let mut bytes = vec![0u8; identity.size as usize];
     file.read_exact_at(&mut bytes, 0)
@@ -1515,7 +1652,7 @@ fn desired_agents_with_saved(
                 && option.key == "intent"
                 && value == "observe"
                 && !plan.disable_all
-                && entry.is_some_and(|entry| entry.enabled)
+                && entry.is_some_and(|entry| plan.selected(entry))
             {
                 saved_choice(&agent.id)?
             } else {
@@ -1531,7 +1668,7 @@ fn desired_agents_with_saved(
         }
         agents.push(DesiredAgent {
             id: agent.id.clone(),
-            enabled: !plan.disable_all && entry.is_some_and(|e| e.enabled),
+            enabled: !plan.disable_all && entry.is_some_and(|entry| plan.selected(entry)),
             options,
         });
     }
@@ -1682,12 +1819,11 @@ pub(crate) fn prepare_android_uninstall(
     retain_pending_cluster_before_android(prepare_uninstall(lease), || {
         let inventory = crate::uninstall::CommittedInventoryProof::load()?;
         inventory.revalidate()?;
-        uninstall_bridge::export_device_production()?;
-        if !crate::cluster_recovery_snapshot::preserve_if_pending(
-            Path::new(crate::config::ROOT_ZONE),
-            inventory.transaction_id(),
-        )? {
-            return Err("pending QNX removal has no retained recovery snapshot".into());
+        let export = uninstall_bridge::export_device_production()?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&export).map_err(|error| error.to_string())?;
+        if !matches!(value["state"].as_str(), Some("pending" | "restored")) {
+            return Err("Cluster removal has no retained signed request".into());
         }
         inventory.revalidate()
     })
@@ -1761,35 +1897,20 @@ fn prepare_uninstall(lease: Option<&crate::operation_contract::OperationLease>) 
     if let Some(lease) = lease {
         lease.verify_owner()?;
     }
-    drop(guard);
-    match prepared {
-        true => Ok(()),
-        false => {
-            if let Err(error) = continue_uninstall_finalization() {
-                if error.starts_with(UNINSTALL_FAILED) {
-                    return Err(error);
-                }
-                crate::log::debug(
-                    "cluster",
-                    &format!("retained uninstall continuation pending: {error}"),
-                );
-            }
-            // A transient wake failure must not turn durable asynchronous work
-            // into a terminal Settings rollback. The next bounded poll retries.
-            if !dir
-                .entry_exists(UNINSTALL_REPORT)
-                .map_err(|e| e.to_string())?
-            {
-                if let Err(error) = wake_courier() {
-                    crate::log::debug(
-                        "cluster",
-                        &format!("uninstall courier wake pending: {error}"),
-                    );
-                }
-            }
-            Err(UNINSTALL_PENDING.into())
-        }
+    if prepared {
+        return uninstall_bridge::publish_verified_completion(&store);
     }
+    drop(guard);
+    if let Err(error) = continue_uninstall_finalization(lease) {
+        if error.starts_with(UNINSTALL_FAILED) {
+            return Err(error);
+        }
+        crate::log::debug(
+            "cluster",
+            &format!("retained uninstall continuation pending: {error}"),
+        );
+    }
+    Err(UNINSTALL_PENDING.into())
 }
 
 fn wake_if_changed(changed: bool, wake: impl FnOnce() -> Result<()>) {
@@ -1800,7 +1921,7 @@ fn wake_if_changed(changed: bool, wake: impl FnOnce() -> Result<()>) {
     }
 }
 #[cfg(target_os = "android")]
-fn wake_courier() -> Result<()> {
+pub(super) fn wake_courier() -> Result<()> {
     let output = crate::fixed_process::output(
         "/system/bin/cmd",
         &[
@@ -1825,27 +1946,63 @@ fn wake_courier() -> Result<()> {
     }
 }
 #[cfg(not(target_os = "android"))]
-fn wake_courier() -> Result<()> {
+pub(super) fn wake_courier() -> Result<()> {
     Ok(())
 }
 
 pub(crate) fn take_production(request_id: &str) -> Result<Handoff> {
-    let guard = crate::operation_contract::GenerationGuard::acquire_in(Path::new(
-        crate::config::ROOT_ZONE,
-    ))?;
-    let generation = crate::generation::GenerationStore::production()
-        .active()
-        .map_err(|e| e.to_string())?;
-    let plan = crate::plan::read_runtime_and_validate(&generation);
-    let projected = project(&generation, &plan)?;
-    let store = Store::production();
-    let handoff = if projected {
-        store.take(request_id, || production_artifacts(&generation))?
-    } else {
-        store.take_inner(request_id, true, || production_artifacts(&generation))?
+    take_with_generation_guard(Path::new(crate::config::ROOT_ZONE), request_id, || {
+        let generation = crate::generation::GenerationStore::production()
+            .active()
+            .map_err(|e| e.to_string())?;
+        let plan = crate::plan::read_runtime_and_validate(&generation);
+        let projected = project(&generation, &plan)?;
+        Store::production().take_inner(request_id, !projected, false, || {
+            production_artifacts(&generation)
+        })
+    })
+}
+
+fn take_with_generation_guard(
+    root: &Path,
+    request_id: &str,
+    take: impl FnOnce() -> Result<Handoff>,
+) -> Result<Handoff> {
+    let guard = match crate::operation_contract::GenerationGuard::acquire_in(root) {
+        Ok(guard) => guard,
+        Err(error) if error == "operation busy" => {
+            return Ok(Handoff::take(request_id, TakeResult::Busy {}));
+        }
+        Err(error) => return Err(error),
     };
+    let handoff = take()?;
     guard.verify_owner()?;
     Ok(handoff)
+}
+
+#[test]
+fn courier_take_under_generation_contention_returns_busy_without_accessing_mailbox() {
+    let temporary = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let request_id = "b".repeat(64);
+    let held = crate::operation_contract::GenerationGuard::acquire_in(temporary.path()).unwrap();
+    // Lock contention carries no lease or descriptors. A later take still
+    // follows normal generation and mailbox validation.
+    let busy = take_with_generation_guard(temporary.path(), &request_id, || {
+        panic!("busy take must not access the mailbox")
+    })
+    .unwrap();
+    assert!(matches!(
+        busy.response,
+        LocalResponse::Take { request_id: observed_id, result: TakeResult::Busy {}, .. }
+            if observed_id == request_id
+    ));
+    assert!(busy.descriptors.is_empty());
+    drop(held);
+
+    let untrusted_mailbox = take_with_generation_guard(temporary.path(), &request_id, || {
+        Err("mailbox malformed".into())
+    });
+    assert!(matches!(untrusted_mailbox, Err(error) if error == "mailbox malformed"));
 }
 pub(crate) fn result_production(
     request: &LocalRequest,
@@ -2108,19 +2265,32 @@ impl Store {
         let provision_bytes = input
             .read_trusted(PROVISION_FILE, 16 * 1024, 0o600)
             .map_err(|e| e.to_string())?;
-        let provision: Provision = parse(&provision_bytes, 16 * 1024)?;
-        provision.validate()?;
-        let mut seed = input
+        let seed = input
             .read_trusted(SEED_FILE, 32, 0o600)
             .map_err(|e| e.to_string())?;
-        let mut raw: [u8; 32] = seed
+        let credentials = input
+            .read_trusted(CREDENTIAL_FILE, 65536, 0o600)
+            .map_err(|e| e.to_string())?;
+        self.commit_provision(voboost_contract::runtime_owner::ClusterPairing {
+            provision: provision_bytes,
+            seed,
+            credentials,
+        })
+    }
+
+    pub(super) fn commit_provision(
+        &self,
+        material: voboost_contract::runtime_owner::ClusterPairing,
+    ) -> Result<()> {
+        let provision: Provision = parse(&material.provision, 16 * 1024)?;
+        provision.validate()?;
+        let mut raw: [u8; 32] = material.seed
             .as_slice()
             .try_into()
             .map_err(|_| "device seed must be raw32")?;
         let key = SigningKey::from_bytes(&raw);
         raw.fill(0);
         if key.verifying_key().to_bytes() != raw32(&provision.android_public_key)? {
-            seed.fill(0);
             return Err("provided signing seed is not the paired device authority".into());
         }
         if provision
@@ -2132,16 +2302,11 @@ impl Store {
             ])
             .is_err()
         {
-            seed.fill(0);
             return Err("device signing authority cannot be a release role".into());
         }
-        let credentials = input
-            .read_trusted(CREDENTIAL_FILE, 65536, 0o600)
-            .map_err(|e| e.to_string())?;
-        if credentials.len() as u64 != provision.transport.credentials.size
-            || hash(&credentials) != provision.transport.credentials.sha256
+        if material.credentials.len() as u64 != provision.transport.credentials.size
+            || hash(&material.credentials) != provision.transport.credentials.sha256
         {
-            seed.fill(0);
             return Err("provided credentials identity mismatch".into());
         }
         let dir = self.directory()?;
@@ -2154,11 +2319,6 @@ impl Store {
                     error.to_string()
                 }
             })?;
-        let material = voboost_contract::runtime_owner::ClusterPairing {
-            provision: provision_bytes,
-            seed,
-            credentials,
-        };
         #[cfg(not(test))]
         {
             match crate::owner_client::call(
@@ -2180,6 +2340,30 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receipt_reports_writable_and_unlinked_descriptors_separately() {
+        let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = directory.path().join("receipt.vbc");
+        let bytes = b"receipt";
+        std::fs::write(&path, bytes).unwrap();
+        let identity = BlobIdentity {
+            size: bytes.len() as u64,
+            sha256: hash(bytes),
+        };
+        let readonly = File::open(&path).unwrap();
+        assert_eq!(read_receipt(&readonly, &identity).unwrap(), bytes);
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(
+            read_receipt(&writable, &identity).unwrap_err(),
+            "receipt descriptor is not readonly"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            read_receipt(&readonly, &identity).unwrap_err(),
+            "receipt descriptor has 0 links, expected one"
+        );
+    }
+
     #[test]
     fn provisioning_retries_the_same_stage_after_the_mailbox_is_unlocked() {
         let tmp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
@@ -2850,19 +3034,20 @@ mod tests {
                     dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap(),
                     signed
                 );
-                assert!(voboost_shared::cluster_mailbox::reject_pending_uninstall(
-                    tmp.path(),
-                    &roles
-                )
-                .is_err());
+                assert!(
+                    voboost_shared::cluster_mailbox::reject_pending_uninstall(tmp.path(), &roles)
+                        .is_err()
+                );
             }
-            assert!(store
-                .prepare_uninstall_initial(&"b".repeat(64), || Ok((
-                    core(&generation),
-                    generation.catalog_sha256.clone(),
-                    vec![]
-                )))
-                .is_err());
+            assert!(
+                store
+                    .prepare_uninstall_initial(&"b".repeat(64), || Ok((
+                        core(&generation),
+                        generation.catalog_sha256.clone(),
+                        vec![]
+                    )))
+                    .is_err()
+            );
             assert_eq!(
                 dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap(),
                 signed
@@ -2928,9 +3113,11 @@ mod tests {
         assert!(!store.prepare_uninstall(&"a".repeat(64)).unwrap());
         let signed = dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap();
         dir.write_atomic(STATE_FILE, &before, 0o600).unwrap();
-        assert!(store
-            .take(&"e".repeat(64), || panic!("must not deliver generation"))
-            .is_err());
+        assert!(
+            store
+                .take(&"e".repeat(64), || panic!("must not deliver generation"))
+                .is_err()
+        );
         assert_eq!(
             dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap(),
             signed
@@ -3111,9 +3298,11 @@ mod tests {
         )
         .unwrap();
         let lease = OperationLease::acquire_in(root.path(), descriptor).unwrap();
-        assert!(prepare_uninstall_guard(root.path(), Some(&lease))
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare_uninstall_guard(root.path(), Some(&lease))
+                .unwrap()
+                .is_none()
+        );
         assert!(prepare_uninstall_guard(other.path(), Some(&lease)).is_err());
         assert!(crate::operation_contract::GenerationGuard::acquire_in(root.path()).is_err());
         lease.verify_owner().unwrap();
@@ -3129,10 +3318,12 @@ mod tests {
             .unwrap()
             .write_atomic(SEED_FILE, &[73; 32], 0o600)
             .unwrap();
-        assert!(store
-            .prepare_uninstall(&"a".repeat(64))
-            .unwrap_err()
-            .contains("partial"));
+        assert!(
+            store
+                .prepare_uninstall(&"a".repeat(64))
+                .unwrap_err()
+                .contains("partial")
+        );
     }
 
     #[test]
@@ -3201,12 +3392,8 @@ mod tests {
                 installed_evidence: Some(InstalledEvidence::QnxRestored {
                     startup: AbsenceStartup {
                         path: "/scripts/startup_cluster.sh".into(),
-                        original_sha256:
-                            "c26b4913707a1e96933f48a07d6957857cc52853a7e405eb29b2adab9b84f47a"
-                                .into(),
-                        restored_sha256:
-                            "c26b4913707a1e96933f48a07d6957857cc52853a7e405eb29b2adab9b84f47a"
-                                .into(),
+                        original_sha256: "2".repeat(64),
+                        restored_sha256: "2".repeat(64),
                     },
                     restore_fence_sha256: hash(&encode(&request.transaction_id).unwrap()),
                     resident_restore:
@@ -3382,7 +3569,7 @@ mod tests {
             };
             assert_eq!(generation.catalog.cluster_runtime.is_some(), has_runtime);
             let empty = store
-                .take_inner(&"c".repeat(64), true, || {
+                .take_inner(&"c".repeat(64), true, true, || {
                     panic!("must not create generation")
                 })
                 .unwrap();
@@ -3393,22 +3580,26 @@ mod tests {
                     ..
                 }
             ));
-            assert!(!store
-                .prepare_uninstall_initial(&"a".repeat(64), || Ok((
-                    core(&generation),
-                    generation.catalog_sha256.clone(),
-                    vec![]
-                )))
-                .unwrap());
-            assert!(!store
-                .prepare_uninstall_initial(&"a".repeat(64), || Ok((
-                    core(&generation),
-                    generation.catalog_sha256.clone(),
-                    vec![]
-                )))
-                .unwrap());
+            assert!(
+                !store
+                    .prepare_uninstall_initial(&"a".repeat(64), || Ok((
+                        core(&generation),
+                        generation.catalog_sha256.clone(),
+                        vec![]
+                    )))
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .prepare_uninstall_initial(&"a".repeat(64), || Ok((
+                        core(&generation),
+                        generation.catalog_sha256.clone(),
+                        vec![]
+                    )))
+                    .unwrap()
+            );
             let handoff = store
-                .take_inner(&"d".repeat(64), true, || {
+                .take_inner(&"d".repeat(64), true, true, || {
                     panic!("uninstall has no artifacts")
                 })
                 .unwrap();
@@ -3445,9 +3636,11 @@ mod tests {
             .unwrap();
         store.import_provision(&input).unwrap();
         std::fs::remove_file(store.path.join(STATE_FILE)).unwrap();
-        assert!(store
-            .project(&core(&generation), &generation.catalog_sha256, vec![])
-            .is_err());
+        assert!(
+            store
+                .project(&core(&generation), &generation.catalog_sha256, vec![])
+                .is_err()
+        );
         assert!(!store.path.join(STATE_FILE).exists());
     }
     #[test]
@@ -3462,20 +3655,26 @@ mod tests {
             .project(&core(&generation), &generation.catalog_sha256, vec![])
             .unwrap();
         assert!(!store.prepare_uninstall(&"a".repeat(64)).unwrap());
-        assert!(store
-            .load(&store.directory().unwrap())
-            .unwrap()
-            .unwrap()
-            .pending
-            .is_some());
+        assert!(
+            store
+                .load(&store.directory().unwrap())
+                .unwrap()
+                .unwrap()
+                .pending
+                .is_some()
+        );
         std::fs::remove_file(store.path.join(STATE_FILE)).unwrap();
-        assert!(store
-            .project(&core(&generation), &generation.catalog_sha256, vec![])
-            .is_err());
+        assert!(
+            store
+                .project(&core(&generation), &generation.catalog_sha256, vec![])
+                .is_err()
+        );
         assert!(store.prepare_uninstall(&"a".repeat(64)).is_err());
-        assert!(store
-            .take(&"d".repeat(64), || panic!("must not deliver"))
-            .is_err());
+        assert!(
+            store
+                .take(&"d".repeat(64), || panic!("must not deliver"))
+                .is_err()
+        );
         assert!(store.import_provision(&input).is_err());
         assert!(!store.path.join(STATE_FILE).exists());
     }
@@ -3509,9 +3708,11 @@ mod tests {
             );
             store.import_provision(&input).unwrap();
             let generation = generation();
-            assert!(store
-                .project(&core(&generation), &generation.catalog_sha256, vec![])
-                .unwrap());
+            assert!(
+                store
+                    .project(&core(&generation), &generation.catalog_sha256, vec![])
+                    .unwrap()
+            );
             let state = store.load(&dir).unwrap().unwrap();
             assert_eq!(state.desired_revision, 1);
             assert!(matches!(state.delivery_state, DeliveryState::Pending));
@@ -3588,9 +3789,11 @@ mod tests {
         let lock = dir.lock_transaction(Duration::from_millis(20)).unwrap();
         let generation = generation();
         assert!(store.import_provision(&input).is_err());
-        assert!(store
-            .project(&core(&generation), &generation.catalog_sha256, vec![])
-            .is_err());
+        assert!(
+            store
+                .project(&core(&generation), &generation.catalog_sha256, vec![])
+                .is_err()
+        );
         assert!(!store.path.join(PROVISION_FILE).exists());
         assert!(!store.path.join(STATE_FILE).exists());
         drop(lock);
@@ -3652,10 +3855,12 @@ mod tests {
             .unwrap()
             .write_atomic(PROVISION_FILE, &encode(&changed).unwrap(), 0o600)
             .unwrap();
-        assert!(store
-            .import_provision(&input)
-            .unwrap_err()
-            .contains("immutable"));
+        assert!(
+            store
+                .import_provision(&input)
+                .unwrap_err()
+                .contains("immutable")
+        );
         assert_eq!(
             dir.read_trusted(STATE_FILE, MAX_STATE_BYTES, 0o600)
                 .unwrap(),
@@ -3700,10 +3905,12 @@ mod tests {
             .unwrap()
             .write_atomic(SEED_FILE, &[75; 32], 0o600)
             .unwrap();
-        assert!(store
-            .import_provision(&input)
-            .unwrap_err()
-            .contains("paired device"));
+        assert!(
+            store
+                .import_provision(&input)
+                .unwrap_err()
+                .contains("paired device")
+        );
         assert_eq!(dir.read_trusted(SEED_FILE, 32, 0o600).unwrap(), [73; 32]);
     }
     pub(super) fn generation() -> crate::generation::VerifiedGeneration {
@@ -3889,12 +4096,14 @@ mod tests {
             let mut bad = serde_json::to_vec(&value).unwrap();
             bad.push(b'\n');
             assert!(crate::catalog::AgentCatalog::parse(&bad).is_err());
-            assert!(Catalog::parse(
-                &bad,
-                crate::catalog::AGENT_ENTRY_ABI_SHA256,
-                voboost_contract::domain_catalog::NATIVE_ENTRY_ABI_SHA256
-            )
-            .is_err());
+            assert!(
+                Catalog::parse(
+                    &bad,
+                    crate::catalog::AGENT_ENTRY_ABI_SHA256,
+                    voboost_contract::domain_catalog::NATIVE_ENTRY_ABI_SHA256
+                )
+                .is_err()
+            );
         }
     }
 }
@@ -3966,6 +4175,247 @@ mod multi_target_projection_tests {
         state.delivery_state = DeliveryState::Idle;
         state
     }
+
+    fn confirmed_store(path: &Path) -> Store {
+        let input = path.join("input");
+        super::tests::provision_input(&input);
+        let store = Store::at(&path.join("cluster"));
+        store.import_provision(&input).unwrap();
+        let mut confirmed = fixture();
+        confirmed
+            .expected_targets
+            .get_mut("font-cyrillic")
+            .unwrap()
+            .truncate(1);
+        store
+            .persist(&store.directory().unwrap(), &confirmed)
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn undelivered_take_can_be_reissued_immediately_without_accepting_a_receipt() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let store = confirmed_store(temp.path());
+        let before = store.snapshot().unwrap().unwrap();
+        let take = |request_id: &str| {
+            store
+                .take(request_id, || panic!("observe has no artifacts"))
+                .unwrap()
+        };
+        let handoff = take(&"d".repeat(64));
+        let LocalResponse::Take {
+            result:
+                TakeResult::Ready {
+                    lease_id,
+                    transaction_id,
+                    ..
+                },
+            ..
+        } = &handoff.response
+        else {
+            panic!("observation lease unavailable");
+        };
+        store
+            .release_undelivered(lease_id, &"b".repeat(64))
+            .unwrap();
+        assert!(matches!(
+            take(&"e".repeat(64)).response,
+            LocalResponse::Take {
+                result: TakeResult::Busy {},
+                ..
+            }
+        ));
+
+        let (mut server, courier) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(courier);
+        let error =
+            crate::ota_transport::reply_cluster(&mut server, &handoff, |lease, transaction| {
+                store.release_undelivered(lease, transaction)
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.observation_revision, before.observation_revision);
+        assert_eq!(snapshot.snapshot_revision, before.snapshot_revision);
+        let LocalResponse::Take {
+            result:
+                TakeResult::Ready {
+                    lease_id: next_lease,
+                    ..
+                },
+            ..
+        } = take(&"f".repeat(64)).response
+        else {
+            panic!("new courier must be able to take immediately");
+        };
+        assert_ne!(lease_id, &next_lease);
+
+        store.release_undelivered(lease_id, transaction_id).unwrap();
+        assert!(matches!(
+            take(&"c".repeat(64)).response,
+            LocalResponse::Take {
+                result: TakeResult::Busy {},
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn undelivered_desired_keeps_the_pending_command_for_a_new_courier() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let store = confirmed_store(temp.path());
+        assert!(
+            store
+                .project_locale(Some(cluster::GlobalLocale {
+                    locale: 3,
+                    revision: 1,
+                    endpoint_identity: 5,
+                    lifecycle_generation: 1,
+                    document_generation: 1,
+                }))
+                .unwrap()
+        );
+        let take = |request_id: &str| {
+            store
+                .take(request_id, || panic!("desired has no artifacts"))
+                .unwrap()
+                .response
+        };
+        let LocalResponse::Take {
+            result:
+                TakeResult::Ready {
+                    lease_id,
+                    transaction_id,
+                    ..
+                },
+            ..
+        } = take(&"d".repeat(64))
+        else {
+            panic!("expected a desired lease");
+        };
+        let snapshot = store.snapshot().unwrap().unwrap();
+        store
+            .release_undelivered(&lease_id, &transaction_id)
+            .unwrap();
+        let awaiting_delivery = store.snapshot().unwrap().unwrap();
+        assert_eq!(
+            awaiting_delivery.desired_revision,
+            snapshot.desired_revision
+        );
+        assert_eq!(awaiting_delivery.observation_revision, 0);
+        assert!(matches!(
+            awaiting_delivery.delivery_state,
+            DeliveryState::Pending
+        ));
+        let LocalResponse::Take {
+            result:
+                TakeResult::Ready {
+                    lease_id: next_lease,
+                    transaction_id: retried_transaction,
+                    ..
+                },
+            ..
+        } = take(&"e".repeat(64))
+        else {
+            panic!("expected the retained desired command");
+        };
+        assert_eq!(retried_transaction, transaction_id);
+        assert_ne!(next_lease, lease_id);
+    }
+
+    #[test]
+    fn observation_refresh_keeps_the_accepted_snapshot_until_transport_fails() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let store = confirmed_store(temp.path());
+        let before = store.snapshot().unwrap().unwrap();
+        assert_eq!(before.agents[0].state, ObservedState::Applied);
+        let handoff = store
+            .take(&"d".repeat(64), || panic!("observe has no artifacts"))
+            .unwrap();
+        let LocalResponse::Take {
+            result:
+                TakeResult::Ready {
+                    lease_id,
+                    transaction_id,
+                    ..
+                },
+            ..
+        } = handoff.response
+        else {
+            panic!("observe request unavailable");
+        };
+        let state = store.load(&store.directory().unwrap()).unwrap().unwrap();
+        assert_eq!(
+            state.pending.as_ref().unwrap().request.kind,
+            RequestKind::Observe
+        );
+        let during = store.snapshot().unwrap().unwrap();
+        assert!(matches!(during.delivery_state, DeliveryState::Idle));
+        assert_eq!(during.snapshot_revision, before.snapshot_revision);
+        assert_eq!(during.observation_revision, before.observation_revision);
+        assert_eq!(during.boot_id, before.boot_id);
+        assert_eq!(during.daemon_epoch, before.daemon_epoch);
+        assert_eq!(during.agents[0].state, ObservedState::Applied);
+        assert_eq!(during.agents[0].process, before.agents[0].process);
+        store
+            .result(
+                &LocalRequest::Result {
+                    protocol_version: 1,
+                    request_id: "e".repeat(64),
+                    lease_id,
+                    transaction_id,
+                    transport_outcome: TransportOutcome::Unavailable,
+                    receipt: None,
+                },
+                None,
+            )
+            .unwrap();
+        let lost = store.snapshot().unwrap().unwrap();
+        assert!(matches!(lost.delivery_state, DeliveryState::Unavailable));
+        assert_eq!(lost.observation_revision, 0);
+        assert_eq!(lost.agents[0].state, ObservedState::WaitingProcess);
+        store
+            .take(&"f".repeat(64), || panic!("observe has no artifacts"))
+            .unwrap();
+        assert_eq!(store.snapshot().unwrap().unwrap().observation_revision, 0);
+    }
+
+    #[test]
+    fn expired_observation_refresh_withdraws_the_snapshot_before_retry() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let store = confirmed_store(temp.path());
+        store
+            .take(&"d".repeat(64), || panic!("observe has no artifacts"))
+            .unwrap();
+        let dir = store.directory().unwrap();
+        let mut refreshing = store.load(&dir).unwrap().unwrap();
+        let revision = refreshing.snapshot_revision;
+        refreshing
+            .pending
+            .as_mut()
+            .unwrap()
+            .lease
+            .as_mut()
+            .unwrap()
+            .until_ms = 0;
+        store.persist(&dir, &refreshing).unwrap();
+
+        let expired = store.snapshot().unwrap().unwrap();
+        assert!(matches!(expired.delivery_state, DeliveryState::Pending));
+        assert_eq!(expired.snapshot_revision, revision + 1);
+        assert_eq!(expired.observation_revision, 0);
+        assert_eq!(expired.agents[0].state, ObservedState::WaitingProcess);
+        assert_eq!(
+            store.snapshot().unwrap().unwrap().snapshot_revision,
+            expired.snapshot_revision
+        );
+        store
+            .take(&"e".repeat(64), || panic!("observe has no artifacts"))
+            .unwrap();
+        assert_eq!(store.snapshot().unwrap().unwrap().observation_revision, 0);
+    }
+
     #[test]
     fn new_android_owner_requires_fresh_correlated_native_receipt() {
         let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();

@@ -243,11 +243,23 @@ impl Store {
                 .filter(|(_, value)| value["enabled"] == true)
                 .map(|(id, _)| id.clone()),
         );
+        if let Some(groups) = config["groups"].as_object() {
+            let disabled: std::collections::BTreeSet<_> = groups
+                .iter()
+                .filter(|(_, enabled)| *enabled == false)
+                .filter_map(|(id, _)| voboost_contract::desired::Group::parse(id))
+                .collect();
+            if !disabled.is_empty() {
+                for source in self.group_members(|group| disabled.contains(&group))? {
+                    self.native_enabled.remove(&source);
+                }
+            }
+        }
         // Only durable enabled state grants native automation. UI cleanup
         // acknowledgements cannot extend authority after the user saved OFF.
         self.native_configured = self.native_enabled.clone();
         self.refresh_desired_catalog_fences(&config);
-        self.apply_desired_off_fences();
+        self.apply_desired_off_fences()?;
         for codec in super::native::CODECS {
             if !self.native_enabled.contains(codec.id) {
                 continue;

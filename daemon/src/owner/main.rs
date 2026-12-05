@@ -264,7 +264,10 @@ fn run() -> stdio::Result<()> {
                         ..
                     }
                     | native::Event::CapabilityUnavailable { .. }
-                    | native::Event::ReceiverUnavailable(_)
+                    | native::Event::ReceiverUnavailable {
+                        expected: false,
+                        ..
+                    }
             ) {
                 log::Level::Error
             } else {
@@ -292,10 +295,13 @@ fn run() -> stdio::Result<()> {
                         ("result".into(), format!("{result:?}")),
                     ]),
                 ),
+                native::Event::ReceiverSubscribed => {
+                    ("native CAN receiver subscribed", BTreeMap::new())
+                }
                 native::Event::ReceiverAvailable => {
                     ("native CAN receiver available", BTreeMap::new())
                 }
-                native::Event::ReceiverUnavailable(reason) => (
+                native::Event::ReceiverUnavailable { reason, .. } => (
                     "native CAN receiver unavailable",
                     BTreeMap::from([("reason".into(), reason)]),
                 ),

@@ -476,31 +476,39 @@ impl GenerationStore {
             .is_some_and(|plan| plan.valid && plan.disable_all)
     }
 
-    /// Freeze the fixed generation staging marker after crash recovery and
-    /// before uninstall authority can be published.
+    /// Retire the uncommitted app staging after uninstall owns the generation
+    /// writer. The active generation is still needed by the recovery worker.
     pub fn freeze_for_uninstall(&self) -> Result<()> {
         self.ensure_layout()?;
         ensure!(
             self.read_activation_journal()?.is_none(),
             "generation activation journal remains during uninstall freeze"
         );
-        let incoming = match Directory::open(&self.incoming) {
+        let parent = Directory::open(
+            self.incoming.parent().context("incoming staging parent is absent")?,
+        )?;
+        parent.validate_owner_not_writable(current_uid(), current_gid())?;
+        let name = self.incoming.file_name().and_then(|name| name.to_str())
+            .context("incoming staging basename is absent")?;
+        let incoming = match parent.open_child(name) {
             Ok(dir) => dir,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        match incoming.unlink(READY_MARKER) {
-            Ok(()) => incoming.sync_all()?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        let (uid, gid) = incoming.owner()?;
+        incoming.validate_owner_mode(uid, gid, 0o700)?;
+        let daemon = (current_uid(), current_gid());
+        if (uid, gid) != daemon {
+            ensure!(
+                uid == gid && (10000..=19999).contains(&uid),
+                "uninstall staging owner is outside Android user 0"
+            );
+            incoming.set_owner(daemon.0, daemon.1)?;
         }
-        ensure!(
-            matches!(
-                incoming.read_untrusted(READY_MARKER, 0),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            ),
-            "generation ready marker survived uninstall freeze"
-        );
+        // The root-owned parent prevents replacement of the fixed directory.
+        // Removing this tree does not follow symlinks in its former app contents.
+        fs::remove_dir_all(&self.incoming).context("retire uncommitted generation staging")?;
+        parent.sync_all()?;
         Ok(())
     }
 

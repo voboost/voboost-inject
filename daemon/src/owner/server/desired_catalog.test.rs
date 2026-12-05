@@ -137,6 +137,78 @@ fn native_sources() -> Vec<&'static str> {
 }
 
 #[test]
+fn group_off_revokes_the_native_lease_and_on_restores_only_saved_agents_after_restart() {
+    use voboost_contract::desired::{Config, Group};
+
+    let source = native_sources()[0];
+    let mut catalog = checkbox_catalog(&[(source, &[]), ("already-off", &[]), ("other", &[])]);
+    catalog.agents[0].category = Some("vehicle".into());
+    catalog.agents[1].category = Some("vehicle".into());
+    catalog.agents[2].category = Some("interface".into());
+    let (root, _) = publish(&catalog);
+    let original = json!({
+        (source): {"enabled":true,"options":{"intent":"observe"}},
+        "already-off": {"enabled":false,"options":{}},
+        "other": {"enabled":true,"options":{}},
+    });
+    write_config(
+        root.path(),
+        &json!({
+            "schemaVersion":2,"startup":"interface","userRevision":0,"fieldRevisions":{},
+            "groups":{"vehicle":true},"agents":original,
+        }),
+    );
+    let config = |store: &Store| Config::decode(&store.config().unwrap().unwrap()).unwrap();
+    let group = Field::Group {
+        group: Group::Vehicle,
+    };
+    let input = |request_id| Input {
+        boot_id: BOOT.into(),
+        endpoint_epoch: 1,
+        request_id,
+        injector_pid: PRODUCER.0,
+        injector_starttime: PRODUCER.1,
+    };
+
+    let mut store = Store::new(root.path(), SESSION).unwrap();
+    store.initialize_native(BOOT).unwrap();
+    let admission = store.admission(source).unwrap();
+    assert!(store
+        .save_desired_with(&group, &false.into(), &input(1), |_, _| {
+            Err(io::Error::other("injected file fsync failure"))
+        })
+        .is_err());
+    assert!(!admission.current());
+    assert!(store.admission(source).is_none());
+    assert!(config(&store).group_enabled(Group::Vehicle));
+
+    store
+        .save_desired(&group, &false.into(), &input(2))
+        .unwrap();
+    assert!(store.native_enabled().contains("other"));
+    assert!(!store.native_enabled().contains(source));
+    let saved = config(&store);
+    assert!(!saved.group_enabled(Group::Vehicle));
+    assert_eq!(serde_json::to_value(&saved.agents).unwrap(), original);
+    assert_eq!(saved.field_revisions.len(), 1);
+    assert!(saved.field_revisions.contains_key("groups/vehicle"));
+
+    let mut restarted = Store::new(root.path(), SESSION).unwrap();
+    restarted.initialize_native(BOOT).unwrap();
+    assert!(restarted.admission(source).is_none());
+    restarted
+        .save_desired(&group, &true.into(), &input(3))
+        .unwrap();
+    assert!(restarted.admission(source).is_some());
+    assert!(!restarted.native_enabled().contains("already-off"));
+    assert!(restarted.native_enabled().contains("other"));
+    let saved = config(&restarted);
+    assert!(saved.group_enabled(Group::Vehicle));
+    assert_eq!(serde_json::to_value(&saved.agents).unwrap(), original);
+    assert_eq!(saved.field_revisions.len(), 1);
+}
+
+#[test]
 fn the_active_catalog_is_read_from_the_published_generation_pointer() {
     assert_eq!(
         ACTIVE_POINTER, "current",

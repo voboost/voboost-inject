@@ -522,25 +522,45 @@ fn serve_cluster(
     descriptors: Vec<OwnedFd>,
 ) -> io::Result<()> {
     use voboost_contract::cluster_wire::LocalRequest;
-    let handoff = match &request {
+    let (operation, handoff) = match &request {
         LocalRequest::Take { request_id, .. } => {
             if !descriptors.is_empty() {
                 return Err(invalid("Cluster take carries descriptors"));
             }
-            crate::cluster_control::take_production(request_id).map_err(|e| invalid(&e))?
+            (
+                "take",
+                crate::cluster_control::take_production(request_id)
+                    .map_err(|error| invalid(&format!("Cluster take: {error}")))?,
+            )
         }
         LocalRequest::Result { receipt, .. } => {
             if descriptors.len() != usize::from(receipt.is_some()) {
                 return Err(invalid("Cluster receipt descriptor count differs"));
             }
             let file = descriptors.into_iter().next().map(File::from);
-            crate::cluster_control::Handoff {
-                response: crate::cluster_control::result_production(&request, file.as_ref())
-                    .map_err(|e| invalid(&e))?,
-                descriptors: Vec::new(),
-            }
+            (
+                "result",
+                crate::cluster_control::Handoff {
+                    response: crate::cluster_control::result_production(&request, file.as_ref())
+                        .map_err(|error| invalid(&format!("Cluster result: {error}")))?,
+                    descriptors: Vec::new(),
+                },
+            )
         }
     };
+    reply_cluster(stream, &handoff, |lease, transaction| {
+        crate::cluster_control::Store::production().release_undelivered(lease, transaction)
+    })
+    .map_err(|error| io::Error::new(error.kind(), format!("Cluster {operation} reply: {error}")))
+}
+
+pub(super) fn reply_cluster(
+    stream: &mut UnixStream,
+    handoff: &crate::cluster_control::Handoff,
+    release: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> io::Result<()> {
+    use voboost_contract::cluster_wire::{LocalResponse, TakeResult};
+
     let bytes = handoff
         .response
         .canonical_bytes()
@@ -550,7 +570,34 @@ fn serve_cluster(
         .iter()
         .map(AsRawFd::as_raw_fd)
         .collect::<Vec<_>>();
-    write_frame_descriptors(stream, &bytes, &descriptors)
+    let written = write_frame_descriptors(stream, &bytes, &descriptors);
+    match (&written, &handoff.response) {
+        (
+            Err(error),
+            LocalResponse::Take {
+                result:
+                    TakeResult::Ready {
+                        lease_id,
+                        transaction_id,
+                        ..
+                    },
+                ..
+            },
+        ) if matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) =>
+        {
+            if let Err(error) = release(lease_id, transaction_id) {
+                crate::log::err(
+                    "ota",
+                    &format!("Cluster disconnected take release failed: {error}"),
+                );
+            }
+        }
+        _ => {}
+    }
+    written
 }
 fn write_frame_descriptors(
     stream: &mut UnixStream,

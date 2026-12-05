@@ -82,10 +82,8 @@ enum ProductCrashCut {
     NativeBeforeReboot,
     NativeRebootPublished,
     NativePostVerified,
-    /// The terminal journal write of a Complete transition happened, but the
-    /// observer projection publish did not (the R24 terminal WAL→projection
-    /// cut).
-    CompleteJournalWritten,
+    /// The terminal journal was written before the observer projection.
+    TerminalJournalWritten,
 }
 
 pub(crate) struct ProductCandidateStore {
@@ -239,7 +237,8 @@ fn previous_apk_restored(root_path: &Path, recovery: &Directory) -> Result<bool,
     ))
 }
 
-fn reject_cluster_uninstall(root: &Path) -> Result<(), String> {
+fn require_cluster_idle_for_update(root: &Path) -> Result<(), String> {
+    crate::cluster_install::require_idle_for_update(root)?;
     voboost_shared::cluster_mailbox::reject_pending_uninstall(
         root,
         &[
@@ -456,7 +455,7 @@ impl ProductCandidateStore {
             ProposalPhase::Pending | ProposalPhase::Reconstructing
         ) {
             let guard = GenerationGuard::acquire_in(&self.root)?;
-            reject_cluster_uninstall(&self.root)?;
+            require_cluster_idle_for_update(&self.root)?;
             let current = ProposalJournal::parse(
                 &transaction
                     .read_trusted(JOURNAL, MAX_STATUS_BYTES, FILE_MODE)
@@ -520,6 +519,17 @@ impl ProductCandidateStore {
         handoff: &CandidateDescriptorHandoff,
         origin: &ProductUpdateOrigin,
     ) -> Result<Admission, String> {
+        self.admit_with_offline_mode(candidate, verified, handoff, origin, None)
+    }
+
+    fn admit_with_offline_mode(
+        &self,
+        candidate: &OtaCandidateHandle,
+        verified: &VerifiedDescriptorCandidate,
+        handoff: &CandidateDescriptorHandoff,
+        origin: &ProductUpdateOrigin,
+        reapply: Option<bool>,
+    ) -> Result<Admission, String> {
         if verified.manifest().digest()? != candidate.manifest_sha256
             || verified.manifest().release_identity != candidate.release_identity
             || handoff.artifacts.len() != candidate.artifacts.len()
@@ -559,15 +569,30 @@ impl ProductCandidateStore {
         // not started by this bounded slice.
         let guard = GenerationGuard::acquire_in(&self.root)?;
         guard.verify_owner()?;
-        reject_cluster_uninstall(&self.root)?;
+        require_cluster_idle_for_update(&self.root)?;
         if let ProductUpdateOrigin::OfflineExplicit {
             expected_active_manifest_sha256,
         } = origin
         {
-            if crate::installed_product::load_manifest_in(&self.root)?.digest()?
-                != *expected_active_manifest_sha256
-            {
+            let active = crate::installed_product::load_manifest_in(&self.root)?;
+            if active.digest()? != *expected_active_manifest_sha256 {
                 return Err("active product content changed since offline inspection".into());
+            }
+            if let Some(reapply) = reapply {
+                let planned = offline_candidate(&active, verified.manifest(), &candidate.transaction_id, reapply)?;
+                if planned != *candidate {
+                    return Err("verified offline product plan changed before admission".into());
+                }
+                verify_release_transition(&active, verified.manifest(), origin)?;
+                if verified.manifest().apk_version_code()? < active.apk_version_code()? {
+                    return Err("offline update APK versionCode is below the installed versionCode".into());
+                }
+                let files: Vec<_> =
+                    planned.artifacts.iter().map(|artifact| artifact.file.as_str()).collect();
+                if !files.is_empty()
+                    && voboost_contract::domain_core::product_update::verify_offline_plan(&files).is_err() {
+                    return Ok(Admission::UnsupportedActivationClass);
+                }
             }
         }
 
@@ -756,7 +781,7 @@ fn continue_generation_only_with_cut(
         journal.phase,
         ProposalPhase::Complete | ProposalPhase::RolledBack
     ) {
-        reject_cluster_uninstall(root_path)?;
+        require_cluster_idle_for_update(root_path)?;
     }
     operation.verify_owner()?;
     if !journal.generation_only && !journal.apk_only && !journal.native_plan && !journal.system_plan
@@ -1048,7 +1073,9 @@ fn continue_generation_only_with_cut(
                 verify_running_product(root_path, &manifest)?;
                 crate::installed_product::verify_candidate_closure_in(&manifest, false, root_path)?;
                 maybe_crash(crash_cut, ProductCrashCut::NativePostVerified);
-                publish_uninstall_inventory(&root, &recovery_tx, crash_cut)?;
+                if !ensure_uninstall_inventory(&root, &recovery_tx, crash_cut)? {
+                    return Ok(Admission::Pending);
+                }
                 verify_uninstall_inventory(&root, &manifest)?;
                 transition(
                     &recovery_tx,
@@ -1100,11 +1127,12 @@ fn continue_generation_only_with_cut(
                 verify_uninstall_inventory(&root, &active)?;
                 journal.rollback_boot_id = Some(current);
                 journal.failure = Some("product activation rolled back".to_string());
-                transition(
+                transition_with_cut(
                     &recovery_tx,
                     &lease,
                     &mut journal,
                     ProposalPhase::RolledBack,
+                    crash_cut,
                 )?;
                 Ok(Admission::ActivationFailed)
             }
@@ -1309,7 +1337,9 @@ fn continue_generation_only_with_cut(
                 }
                 verify_running_product(root_path, &manifest)?;
                 crate::installed_product::verify_candidate_closure_in(&manifest, false, root_path)?;
-                publish_uninstall_inventory(&root, &recovery_tx, crash_cut)?;
+                if !ensure_uninstall_inventory(&root, &recovery_tx, crash_cut)? {
+                    return Ok(Admission::Pending);
+                }
                 verify_uninstall_inventory(&root, &manifest)?;
                 transition(
                     &recovery_tx,
@@ -1401,7 +1431,9 @@ fn continue_generation_only_with_cut(
             }
             ProposalPhase::RestoreSwitched => {
                 if journal.apk_only {
-                    publish_uninstall_inventory(&root, &recovery_tx, crash_cut)?;
+                    if !ensure_uninstall_inventory(&root, &recovery_tx, crash_cut)? {
+                        return Ok(Admission::Pending);
+                    }
                     crate::installed_product::verify_candidate_closure_in(
                         &manifest, false, root_path,
                     )?;
@@ -1434,7 +1466,9 @@ fn continue_generation_only_with_cut(
                 Ok(Admission::Pending)
             }
             ProposalPhase::GenerationSwitched => {
-                publish_uninstall_inventory(&root, &recovery_tx, crash_cut)?;
+                if !ensure_uninstall_inventory(&root, &recovery_tx, crash_cut)? {
+                    return Ok(Admission::Pending);
+                }
                 crate::installed_product::verify_candidate_closure_in(&manifest, false, root_path)?;
                 verify_uninstall_inventory(&root, &manifest)?;
                 transition(
@@ -1467,6 +1501,9 @@ fn continue_generation_only_with_cut(
                 Ok(Admission::Pending)
             }
             ProposalPhase::ProductVerified => {
+                if !confirm_cluster_update(&recovery_tx, &complete, &manifest, &journal)? {
+                    return Ok(Admission::Pending);
+                }
                 transition_with_cut(
                     &recovery_tx,
                     &lease,
@@ -1520,7 +1557,7 @@ fn continue_generation_only_with_cut(
     if journal.generation_only
         && outcome.is_err()
         && durable_phase >= ProposalPhase::RecoveryPrepared
-        && durable_phase < ProposalPhase::Complete
+        && durable_phase < ProposalPhase::ProductVerified
     {
         rollback_generation_only(root_path, &root, &recovery_tx, &mut journal, &lease)?;
         return Ok(Admission::ActivationFailed);
@@ -1528,7 +1565,7 @@ fn continue_generation_only_with_cut(
     if journal.native_plan
         && outcome.is_err()
         && durable_phase >= ProposalPhase::NativePrepared
-        && durable_phase < ProposalPhase::Complete
+        && durable_phase < ProposalPhase::ProductVerified
         && durable_phase != ProposalPhase::NativeRollbackRebootRequired
     {
         if plan_requires_apk(&journal) {
@@ -1650,12 +1687,34 @@ fn converge_mixed_forward(
     if recovered.digest()? != manifest.digest()? {
         return Err("mixed forward convergence republished a divergent manifest".into());
     }
+    if !confirm_cluster_update(recovery_tx, complete, manifest, journal)? {
+        transition(recovery_tx, lease, journal, ProposalPhase::ProductVerified)?;
+        return Ok(Admission::Pending);
+    }
     // The journal contract admits `failure` only in the RolledBack phase, so
     // the converged-forward terminal is a plain Complete: the transaction
     // converged to the complete candidate release. The attempt's failure is
     // reported to this caller via the returned Admission only.
     transition(recovery_tx, lease, journal, ProposalPhase::Complete)?;
     Ok(Admission::ActivationFailed)
+}
+
+fn confirm_cluster_update(
+    recovery: &Directory,
+    complete: &Directory,
+    manifest: &voboost_contract::release::Manifest,
+    journal: &ProposalJournal,
+) -> Result<bool, String> {
+    crate::cluster_update::continue_update(
+        recovery,
+        complete,
+        manifest,
+        &journal.candidate.transaction_id,
+        || {
+            let previous = recovery.open_child(PREVIOUS).map_err(|e| e.to_string())?;
+            load_manifest_from_directory(&previous)
+        },
+    )
 }
 
 /// Mixed APK/native rollback target: the APK identity that was already
@@ -1669,7 +1728,7 @@ fn acquire_update_lease(root: &Path, journal: &ProposalJournal) -> Result<Operat
         journal.phase,
         ProposalPhase::Complete | ProposalPhase::RolledBack
     ) {
-        reject_cluster_uninstall(root)?;
+        require_cluster_idle_for_update(root)?;
     }
     admit_update_with_guard(guard, journal)
 }
@@ -1689,13 +1748,19 @@ fn admit_update_with_guard(
             && current.journal == terminal.journal
             && current.journal_sha256 != terminal.journal_sha256
     }) {
-        let previous_phase = match journal.phase {
-            ProposalPhase::Complete => ProposalPhase::ProductVerified,
-            ProposalPhase::RolledBack => ProposalPhase::LateRollbackRebootRequired,
-            _ => unreachable!(),
-        };
         let mut predecessor_journal = journal.clone();
-        predecessor_journal.phase = previous_phase;
+        predecessor_journal.phase = match journal.phase {
+            ProposalPhase::Complete => ProposalPhase::ProductVerified,
+            ProposalPhase::RolledBack
+                if journal.native_plan && journal.rollback_boot_id.is_some() =>
+            {
+                // The late rollback writer records these only after the reboot.
+                predecessor_journal.failure = None;
+                predecessor_journal.rollback_boot_id = None;
+                ProposalPhase::LateRollbackRebootRequired
+            }
+            _ => return guard.admit(terminal),
+        };
         let previous = operation_projection(&predecessor_journal)?;
         if live.as_ref() == Some(&previous) {
             return guard.reconcile_terminal(&previous, &terminal);
@@ -1723,8 +1788,8 @@ fn transition_with_cut(
     lease.verify_owner()?;
     journal.phase = phase;
     write_journal(recovery, journal)?;
-    if phase == ProposalPhase::Complete {
-        maybe_crash(crash_cut, ProductCrashCut::CompleteJournalWritten);
+    if matches!(phase, ProposalPhase::Complete | ProposalPhase::RolledBack) {
+        maybe_crash(crash_cut, ProductCrashCut::TerminalJournalWritten);
     }
     lease.publish(&operation_projection(journal)?)
 }
@@ -2697,6 +2762,64 @@ fn inventory_snapshot_name(previous: &Directory) -> Result<&'static str, String>
     }
 }
 
+fn ensure_uninstall_inventory(
+    root: &Directory,
+    recovery: &Directory,
+    crash_cut: Option<ProductCrashCut>,
+) -> Result<bool, String> {
+    #[cfg(all(target_os = "android", not(test)))]
+    {
+        let _ = crash_cut;
+        let previous = recovery
+            .open_child(PREVIOUS)
+            .map_err(|error| error.to_string())?;
+        let uninstall = root
+            .open_child("uninstall")
+            .map_err(|error| error.to_string())?;
+        let system = uninstall
+            .open_child("system")
+            .map_err(|error| error.to_string())?;
+        for (source, subdirectory, target) in
+            voboost_contract::product_update::UNINSTALL_INVENTORY_MEMBERS
+        {
+            let expected = previous
+                .read_trusted(source, 1024 * 1024, FILE_MODE)
+                .map_err(|error| format!("read prepared uninstall member {source}: {error}"))?;
+            let directory = if subdirectory.is_empty() {
+                &uninstall
+            } else {
+                &system
+            };
+            match directory.read_trusted(target, 1024 * 1024, FILE_MODE) {
+                Ok(bytes) if bytes == expected => {}
+                Ok(_) => {
+                    start_system_helper()?;
+                    return Ok(false);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    start_system_helper()?;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    return Err(format!("read installed uninstall member {target}: {error}"))
+                }
+            }
+        }
+        let inventory = previous
+            .read_trusted(NEXT_INVENTORY, 64 * 1024, FILE_MODE)
+            .map_err(|error| format!("read prepared installed state: {error}"))?;
+        voboost_shared::installed_state::replace(
+            root,
+            inventory_snapshot_name(&previous)?,
+            &inventory,
+        )
+        .map_err(|error| format!("publish installed state: {error}"))?;
+    }
+    #[cfg(any(not(target_os = "android"), test))]
+    publish_uninstall_inventory(root, recovery, crash_cut)?;
+    Ok(true)
+}
+
 fn publish_uninstall_inventory(
     root: &Directory,
     recovery: &Directory,
@@ -3185,6 +3308,9 @@ fn cleanup_product_transaction(
     {
         return Err("product cleanup requires an exact terminal journal".into());
     }
+    if journal.phase == ProposalPhase::Complete {
+        crate::cluster_update::archive_terminal(root, _recovery_tx)?;
+    }
     root.write_atomic(TERMINAL_RECEIPT, &bytes, FILE_MODE)
         .map_err(|error| error.to_string())?;
     if install_root
@@ -3313,6 +3439,9 @@ fn cleanup_product_transaction(
             voboost_contract::system_update::SYSTEM_FAILURE_ACK,
             voboost_contract::system_update::SYSTEM_ROLLBACK_ACK,
             voboost_contract::system_update::POLICY_PREPARE_ACK,
+            crate::cluster_update::REQUEST,
+            crate::cluster_update::RECEIPT,
+            crate::cluster_update::REBOOT,
             JOURNAL,
         ] {
             unlink_optional(&recovery_tx, name)?;
@@ -3454,6 +3583,18 @@ fn canonical_boot_id(value: &str) -> bool {
         })
 }
 
+fn verify_release_transition(
+    active: &voboost_contract::release::Manifest,
+    candidate: &voboost_contract::release::Manifest,
+    origin: &ProductUpdateOrigin,
+) -> Result<(), String> {
+    voboost_contract::domain_core::product_update::verify_transition(
+        &active.release_identity,
+        &candidate.release_identity,
+        matches!(origin, ProductUpdateOrigin::OfflineExplicit { .. }),
+    )
+}
+
 fn reconstruct_complete(
     root_path: &Path,
     install_tx: &Directory,
@@ -3462,26 +3603,7 @@ fn reconstruct_complete(
     origin: &ProductUpdateOrigin,
 ) -> Result<(), String> {
     let active = crate::installed_product::load_manifest_in(root_path)?;
-    let active_version =
-        semver::Version::parse(&active.release_identity).map_err(|e| e.to_string())?;
-    let candidate_version =
-        semver::Version::parse(&candidate.release_identity).map_err(|e| e.to_string())?;
-    let same_channel = candidate_version.pre.is_empty() == active_version.pre.is_empty();
-    let version_allowed = match origin {
-        // Automatic OTA admission stays strictly newer in the active channel.
-        ProductUpdateOrigin::Ota => candidate_version > active_version,
-        // An explicit offline update applies different content at an equal
-        // SemVer in the same channel; a lower SemVer is always rejected.
-        ProductUpdateOrigin::OfflineExplicit { .. } => candidate_version >= active_version,
-    };
-    if !version_allowed || !same_channel {
-        return Err(match origin {
-            ProductUpdateOrigin::Ota => {
-                "product candidate is not newer in the active channel".to_string()
-            }
-            ProductUpdateOrigin::OfflineExplicit { .. } => "offline product candidate is below the active version or changes the release channel".to_string(),
-        });
-    }
+    verify_release_transition(&active, candidate, origin)?;
     let complete = install_tx
         .open_or_create_private_child(COMPLETE_CANDIDATE)
         .map_err(|e| format!("open complete product candidate: {e}"))?;
@@ -3755,6 +3877,38 @@ fn offline_update_transaction_id(manifest_sha256: &str) -> String {
     crate::trust::sha256_bytes(format!("voboost-offline-update-v1:{manifest_sha256}").as_bytes())
 }
 
+fn offline_candidate(
+    active: &voboost_contract::release::Manifest,
+    manifest: &voboost_contract::release::Manifest,
+    stage: &str,
+    reapply: bool,
+) -> Result<OtaCandidateHandle, String> {
+    let manifest_sha256 = manifest.digest()?;
+    let changes = voboost_contract::domain_core::product_update::offline_changes(
+        &active.artifacts,
+        &manifest.artifacts,
+        reapply,
+        |artifact| (&artifact.file, artifact.size, &artifact.sha256),
+    )?;
+    Ok(OtaCandidateHandle {
+        transaction_id: if reapply {
+            stage.to_string()
+        } else {
+            offline_update_transaction_id(&manifest_sha256)
+        },
+        release_identity: manifest.release_identity.clone(),
+        manifest_sha256,
+        artifacts: changes
+            .into_iter()
+            .map(|artifact| voboost_contract::status::CandidateArtifactIdentity {
+                file: artifact.file.clone(),
+                size: artifact.size,
+                sha256: artifact.sha256.clone(),
+            })
+            .collect(),
+    })
+}
+
 /// Admission entry for the explicit offline product update from the host
 /// installer. The staged transaction directory must contain exactly the
 /// signed candidate closure (manifest, signature, and every artifact the
@@ -3794,7 +3948,7 @@ fn prepare_offline_stage_in(root_path: &Path, stage: &str) -> Result<(), String>
         return Err("offline stage must be lowercase hex64".into());
     }
     let guard = GenerationGuard::acquire_in(root_path)?;
-    reject_cluster_uninstall(root_path)?;
+    require_cluster_idle_for_update(root_path)?;
     let root = Directory::open(root_path).map_err(|e| e.to_string())?;
     root.validate_owner_not_writable(unsafe { libc::geteuid() }, unsafe { libc::getegid() })
         .map_err(|e| e.to_string())?;
@@ -4061,7 +4215,6 @@ fn apply_offline_product_mode_in(
         )
         .map_err(|error| format!("read staged product manifest: {error}"))?;
     let manifest = voboost_contract::release::Manifest::parse(&manifest_bytes)?;
-    let manifest_sha256 = manifest.digest()?;
     // The staged closure is complete, but the activation plan is derived from
     // the changed subset: artifacts whose trusted identity differs from the
     // active manifest (or that the active manifest does not name). Unchanged
@@ -4072,35 +4225,7 @@ fn apply_offline_product_mode_in(
     if reapply {
         verify_reapply_restore_authority(&root, &active_manifest, &manifest)?;
     }
-    let candidate = OtaCandidateHandle {
-        transaction_id: if reapply {
-            staged_transaction_id.to_string()
-        } else {
-            offline_update_transaction_id(&manifest_sha256)
-        },
-        release_identity: manifest.release_identity.clone(),
-        manifest_sha256: manifest_sha256.clone(),
-        artifacts: manifest
-            .artifacts
-            .iter()
-            .filter(|artifact| {
-                (reapply && artifact.file != "voboost-restore")
-                    || active_manifest.artifact(&artifact.file).is_err()
-                    || active_manifest
-                        .artifact(&artifact.file)
-                        .is_ok_and(|previous| {
-                            previous.size != artifact.size || previous.sha256 != artifact.sha256
-                        })
-            })
-            .map(
-                |artifact| voboost_contract::status::CandidateArtifactIdentity {
-                    file: artifact.file.clone(),
-                    size: artifact.size,
-                    sha256: artifact.sha256.clone(),
-                },
-            )
-            .collect(),
-    };
+    let candidate = offline_candidate(&active_manifest, &manifest, staged_transaction_id, reapply)?;
     let mut expected_names: BTreeSet<String> = manifest
         .artifacts
         .iter()
@@ -4188,7 +4313,7 @@ fn apply_offline_product_mode_in(
     let origin = ProductUpdateOrigin::OfflineExplicit {
         expected_active_manifest_sha256: expected_active_manifest_sha256.to_string(),
     };
-    let admission = store.admit(&candidate, &verified, &handoff, &origin)?;
+    let admission = store.admit_with_offline_mode(&candidate, &verified, &handoff, &origin, Some(reapply))?;
     if matches!(
         admission,
         Admission::Pending
@@ -4245,23 +4370,17 @@ fn authorize_reboot_in(root_path: &Path) -> Result<bool, String> {
             .read_trusted(JOURNAL, MAX_STATUS_BYTES, FILE_MODE)
             .map_err(|error| error.to_string())?,
     )?;
-    if journal.candidate.transaction_id != operation.transaction_id
-        || !matches!(
-            journal.phase,
-            ProposalPhase::NativeRebootRequired
-                | ProposalPhase::NativeRollbackRebootRequired
-                | ProposalPhase::SystemRebootRequired
-                | ProposalPhase::SystemRollbackRebootRequired
-        )
-    {
+    if journal.candidate.transaction_id != operation.transaction_id {
         return Err("product reboot WAL authority is invalid".into());
     }
     let expected_boot = match journal.phase {
-        ProposalPhase::NativeRebootRequired => journal.pre_reboot_boot_id.as_deref(),
-        ProposalPhase::NativeRollbackRebootRequired => journal.post_reboot_boot_id.as_deref(),
-        ProposalPhase::SystemRebootRequired => journal.pre_reboot_boot_id.as_deref(),
-        ProposalPhase::SystemRollbackRebootRequired => journal.post_reboot_boot_id.as_deref(),
-        _ => None,
+        ProposalPhase::NativeRebootRequired | ProposalPhase::SystemRebootRequired => {
+            journal.pre_reboot_boot_id.as_deref()
+        }
+        ProposalPhase::NativeRollbackRebootRequired
+        | ProposalPhase::SystemRollbackRebootRequired
+        | ProposalPhase::LateRollbackRebootRequired => journal.post_reboot_boot_id.as_deref(),
+        _ => return Err("product reboot WAL authority is invalid".into()),
     }
     .ok_or_else(|| "product reboot boot ID authority is absent".to_string())?;
     if product_boot_id_in(root_path)? != expected_boot {
@@ -7157,7 +7276,7 @@ mod tests {
             continue_generation_only_with_cut(
                 &fixture.root,
                 &fixture.candidate,
-                Some(ProductCrashCut::CompleteJournalWritten),
+                Some(ProductCrashCut::TerminalJournalWritten),
             )
             .unwrap();
         })
@@ -7516,21 +7635,63 @@ mod tests {
         assert_eq!(projection.outcome, "reboot-required");
         assert_eq!(projection.status_sequence, 74);
         assert_eq!(projection.boot_id, "00000000-0000-0000-0000-000000000002");
+        assert!(authorize_reboot_in(&fixture.root).unwrap());
         // The rollback disk replacement happened in the old boot; after the
-        // requested reboot lands, the operation converges terminal without
-        // ever leaving WAL and observer projection divergent.
+        // requested reboot lands, recovery can publish the terminal state.
         set_host_boot_and_running(
             &root,
             "00000000-0000-0000-0000-000000000003",
             &fixture.old_daemon,
         );
         assert_eq!(
-            ProductCandidateStore {
-                root: fixture.root.clone(),
-                reconstruct: false,
-            }
-            .recover_product_activation()
-            .unwrap(),
+            authorize_reboot_in(&fixture.root).unwrap_err(),
+            "product reboot request is not on its authorized boot"
+        );
+        let journal_path = fixture
+            .root
+            .join(RECOVERY_ROOT)
+            .join(&candidate.transaction_id);
+        let journal_dir = Directory::open(&journal_path).unwrap();
+        assert!(std::panic::catch_unwind(|| {
+            let _ = continue_generation_only_with_cut(
+                &fixture.root,
+                &candidate,
+                Some(ProductCrashCut::TerminalJournalWritten),
+            );
+        })
+        .is_err());
+        let wal = journal_dir
+            .read_trusted(JOURNAL, MAX_STATUS_BYTES, FILE_MODE)
+            .unwrap();
+        assert_eq!(
+            ProposalJournal::parse(&wal).unwrap().phase,
+            ProposalPhase::RolledBack
+        );
+        let previous = projection.canonical_bytes().unwrap();
+        assert_eq!(
+            root.read_trusted("operation.json", MAX_STATUS_BYTES, FILE_MODE)
+                .unwrap(),
+            previous
+        );
+        let store = ProductCandidateStore {
+            root: fixture.root.clone(),
+            reconstruct: false,
+        };
+        let mut changed_projection = projection;
+        changed_projection.status_sequence -= 1;
+        let changed = changed_projection.canonical_bytes().unwrap();
+        root.write_atomic("operation.json", &changed, FILE_MODE)
+            .unwrap();
+        assert!(store.recover_product_activation().is_err());
+        assert_eq!(
+            root.read_trusted("operation.json", MAX_STATUS_BYTES, FILE_MODE)
+                .unwrap(),
+            changed
+        );
+        root.write_atomic("operation.json", &previous, FILE_MODE)
+            .unwrap();
+        assert_eq!(
+            store.recover_product_activation().unwrap(),
             Some(Admission::ActivationFailed)
         );
         let active = crate::installed_product::load_manifest_in(&fixture.root).unwrap();
@@ -7545,12 +7706,6 @@ mod tests {
         assert_eq!(terminal.outcome, "complete");
         assert_eq!(terminal.status_sequence, 78);
         assert_eq!(terminal.reboot_count, 2);
-        // The terminal RolledBack dispatch runs the durable cleanup so the
-        // retained terminal result is readable for later callers.
-        assert_eq!(
-            continue_generation_only(&fixture.root, &candidate).unwrap(),
-            Admission::ActivationFailed
-        );
         assert_eq!(
             read_terminal_result(&fixture.root, &candidate).unwrap(),
             Some(Admission::ActivationFailed)
@@ -8101,7 +8256,7 @@ mod tests {
         store.ensure_idle_for_uninstall().unwrap();
         crate::cluster_control::test_queue_cluster_uninstall(&fixture.root, &current);
         drop(guard);
-        assert!(reject_cluster_uninstall(&fixture.root).is_err());
+        assert!(require_cluster_idle_for_update(&fixture.root).is_err());
         assert_eq!(
             crate::installed_product::load_manifest_in(&fixture.root)
                 .unwrap()
@@ -8416,6 +8571,14 @@ mod tests {
     }
 
     fn offline_fixture(active_identity: &str, candidate_identity: &str) -> OfflineFixture {
+        offline_fixture_with_apk_versions(active_identity, candidate_identity, None)
+    }
+
+    fn offline_fixture_with_apk_versions(
+        active_identity: &str,
+        candidate_identity: &str,
+        apk_versions: Option<(u64, u64)>,
+    ) -> OfflineFixture {
         let active = crate::generation::test_support::zones();
         let active_generation =
             crate::generation::test_support::activate_cluster_variant(&active.store, 1);
@@ -8427,12 +8590,38 @@ mod tests {
             .unwrap()
             .to_path_buf();
         let candidate_zone = crate::generation::test_support::zones();
-        let candidate_generation =
-            crate::generation::test_support::activate_cluster_variant(&candidate_zone.store, 2);
-        let (old_manifest, old_bodies, old_manifest_bytes, old_signature) =
-            signed_product_closure(&active_generation, active_identity);
-        let (new_manifest, new_bodies, new_manifest_bytes, new_signature) =
-            signed_product_closure(&candidate_generation, candidate_identity);
+        let (old, new) = match apk_versions {
+            Some((old_code, new_code)) => {
+                let certificate = "a".repeat(64);
+                (
+                    signed_product_closure_with_app(
+                        &active_generation,
+                        active_identity,
+                        b"fixture:previous-apk",
+                        old_code,
+                        &certificate,
+                    ),
+                    signed_product_closure_with_app(
+                        &active_generation,
+                        candidate_identity,
+                        b"fixture:candidate-apk",
+                        new_code,
+                        &certificate,
+                    ),
+                )
+            }
+            None => {
+                let candidate_generation = crate::generation::test_support::activate_cluster_variant(
+                    &candidate_zone.store, 2,
+                );
+                (
+                    signed_product_closure(&active_generation, active_identity),
+                    signed_product_closure(&candidate_generation, candidate_identity),
+                )
+            }
+        };
+        let (old_manifest, old_bodies, old_manifest_bytes, old_signature) = old;
+        let (new_manifest, new_bodies, new_manifest_bytes, new_signature) = new;
         let root_directory = Directory::open(&root).unwrap();
         for artifact in &old_manifest.artifacts {
             if let crate::installed_product::InstalledAuthority::RootFlat { mode } =
@@ -8492,6 +8681,36 @@ mod tests {
                     FILE_MODE,
                 )
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn offline_apk_admission_rejects_lower_version_before_operation_and_accepts_equal_version() {
+        for code in [1_000_018, 1_000_019] {
+            let fixture = offline_fixture_with_apk_versions(
+                "1.0.0-beta1",
+                "1.0.0-beta1",
+                Some((1_000_019, code)),
+            );
+            let expected = fixture.active_manifest.digest().unwrap();
+            let transaction = offline_update_transaction_id(&fixture.new_manifest.digest().unwrap());
+            stage_full_closure(&fixture.root, &transaction, &fixture);
+            let store = ProductCandidateStore::at_reconstructing(&fixture.root);
+            let result = apply_offline_product_in(&store, &fixture.root, &expected, &transaction);
+            let descriptor = crate::operation_contract::read_current_in(&fixture.root).unwrap();
+            if code < 1_000_019 {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "offline update APK versionCode is below the installed versionCode"
+                );
+                assert!(descriptor.is_none());
+                assert!(!fixture.root.join(RECOVERY_ROOT).join(&transaction).exists());
+            } else {
+                assert_eq!(result.unwrap(), Admission::InstallApk);
+                let descriptor = descriptor.unwrap();
+                assert_eq!(descriptor.transaction_id, transaction);
+                assert_eq!(descriptor.phase, "update-product-apk-install-requested");
+            }
         }
     }
 

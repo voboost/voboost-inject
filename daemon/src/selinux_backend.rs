@@ -3,7 +3,6 @@
 use voboost_shared::daemon_label_contract as labels;
 pub(crate) const PROTECTED_CONTEXT: &str = labels::UNINSTALL_TREE_CONTEXT;
 pub(crate) const RESULT_CONTEXT: &str = labels::UNINSTALL_REPLY_CONTEXT;
-pub(crate) const DATA_CONTEXT: &str = labels::ROOT_CONTEXT;
 
 pub(crate) fn verify_runtime_preconditions() -> Result<(), String> {
     {

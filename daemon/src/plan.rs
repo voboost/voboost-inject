@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use voboost_contract::desired::Group;
 
 use crate::catalog::{Activation, AgentCatalog, AgentStatus};
 use crate::generation::VerifiedGeneration;
@@ -36,6 +37,8 @@ pub struct Plan {
     pub uninstall_cleanup: bool,
     pub log_level: LogLevel,
     pub entries: Vec<PlanEntry>,
+    groups: BTreeMap<Group, bool>,
+    group_by_agent: BTreeMap<String, Group>,
     /// Runtime-only fail-closed scope; canonical enable choices stay intact.
     pub(crate) runtime_fences: BTreeMap<String, String>,
 }
@@ -68,6 +71,8 @@ struct PlanDocument {
     schema_version: u32,
     startup: Startup,
     agents: BTreeMap<String, PlanEntryDocument>,
+    #[serde(default)]
+    groups: BTreeMap<Group, bool>,
     user_revision: u64,
     field_revisions: BTreeMap<String, voboost_contract::desired::Stamp>,
 }
@@ -112,6 +117,7 @@ struct SettingsProjection {
     startup: Startup,
     #[serde(rename = "configuredStartup")]
     configured_startup: Startup,
+    groups: BTreeMap<Group, bool>,
     entries: Vec<SettingsProjectionEntry>,
 }
 
@@ -120,6 +126,7 @@ struct SettingsProjectionEntry {
     id: String,
     status: &'static str,
     category: String,
+    group: Group,
     order: i32,
     applicability: &'static str,
     title: crate::catalog::LocaleMap,
@@ -139,7 +146,7 @@ fn read_and_validate_at(generation: &VerifiedGeneration, path: &std::path::Path)
     let mut plan = match read_canonical_bounded(path) {
         Ok(bytes) => validate(generation, &bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let plan = Plan::defaults_for(generation);
+            let plan = Plan::initial_defaults(generation);
             if let Err(error) = persist_canonical(&plan) {
                 log::err(
                     "plan",
@@ -323,7 +330,19 @@ pub fn validate(generation: &VerifiedGeneration, json_bytes: &[u8]) -> Plan {
 
     let enabled = entries
         .iter()
-        .filter(|entry| entry.enabled)
+        .filter(|entry| {
+            entry.enabled
+                && defaults
+                    .group_by_agent
+                    .get(&entry.id)
+                    .is_none_or(|group| {
+                        parsed
+                            .groups
+                            .get(group)
+                            .copied()
+                            .unwrap_or_else(|| group.default_when_missing())
+                    })
+        })
         .map(|entry| entry.id.clone())
         .collect::<HashSet<_>>();
     if any_enabled_conflict(
@@ -351,7 +370,7 @@ pub fn validate(generation: &VerifiedGeneration, json_bytes: &[u8]) -> Plan {
                 };
                 let left = revision(&agent.id);
                 let right = revision(other);
-                if left == 0 && right == 0 {
+                if left == 0 && right == 0 && parsed.groups.is_empty() {
                     return Plan::invalid();
                 }
                 if left >= right {
@@ -378,6 +397,8 @@ pub fn validate(generation: &VerifiedGeneration, json_bytes: &[u8]) -> Plan {
         uninstall_cleanup: false,
         log_level: LogLevel::Debug,
         entries,
+        groups: parsed.groups,
+        group_by_agent: defaults.group_by_agent,
         runtime_fences,
     }
 }
@@ -435,7 +456,7 @@ pub fn prepare_canonical_transition(
         }
         migrate_plan(previous, next_generation)
     } else {
-        Plan::defaults_for(next_generation)
+        Plan::initial_defaults(next_generation)
     };
     migrated.generation_id = next_generation.id.clone();
     migrated.catalog_sha256 = next_generation.catalog_sha256.clone();
@@ -456,6 +477,7 @@ fn migrate_plan(previous: Plan, next_generation: &VerifiedGeneration) -> Plan {
     }
 
     let mut migrated = Plan::defaults_for(next_generation);
+    migrated.groups = previous.groups;
     migrated.startup = previous.startup;
     migrated.disable_all = migrated.startup == Startup::None;
     migrated.uninstall_cleanup = previous.uninstall_cleanup;
@@ -476,6 +498,9 @@ fn migrate_plan(previous: Plan, next_generation: &VerifiedGeneration) -> Plan {
         {
             entry.enabled = old.enabled;
         }
+    }
+    if !migrated.groups.is_empty() {
+        return migrated;
     }
     for agent in &next_generation.catalog.agents {
         if !migrated
@@ -670,10 +695,25 @@ impl Plan {
         disabled
     }
 
+    pub(crate) fn selected(&self, entry: &PlanEntry) -> bool {
+        entry.enabled
+            && self
+                .group_by_agent
+                .get(&entry.id)
+                .is_none_or(|group| self.group_enabled(*group))
+    }
+
+    fn group_enabled(&self, group: Group) -> bool {
+        self.groups
+            .get(&group)
+            .copied()
+            .unwrap_or_else(|| group.default_when_missing())
+    }
+
     fn effective_enabled(&self, entry: &PlanEntry) -> bool {
         !self.runtime_fences.contains_key(&entry.id)
             && self.startup != Startup::None
-            && entry.enabled
+            && self.selected(entry)
             && (!is_settings_host(&entry.id) || self.startup == Startup::Interface)
     }
 
@@ -690,7 +730,7 @@ impl Plan {
             || (settings_loaded && !self.uninstall_cleanup && is_settings_host(&entry.id))
             || (self.startup == Startup::None
                 && !self.uninstall_cleanup
-                && entry.enabled
+                && self.selected(entry)
                 && !is_settings_host(&entry.id)
                 && admitted_ids.contains(&entry.id))
     }
@@ -707,6 +747,8 @@ impl Plan {
             uninstall_cleanup: false,
             log_level: LogLevel::Debug,
             entries: Vec::new(),
+            groups: BTreeMap::new(),
+            group_by_agent: BTreeMap::new(),
             runtime_fences: BTreeMap::new(),
         }
     }
@@ -724,8 +766,21 @@ impl Plan {
             uninstall_cleanup: false,
             log_level: LogLevel::Debug,
             entries: Vec::new(),
+            groups: BTreeMap::new(),
+            group_by_agent: BTreeMap::new(),
             runtime_fences: BTreeMap::new(),
         }
+    }
+
+    fn initial_defaults(generation: &VerifiedGeneration) -> Self {
+        let mut plan = Self::defaults_for(generation);
+        let has_cluster = plan.group_by_agent.values().any(|group| *group == Group::Cluster);
+        plan.groups = Group::ALL
+            .into_iter()
+            .filter(|group| *group != Group::Cluster || has_cluster)
+            .map(|group| (group, false))
+            .collect();
+        plan
     }
 
     pub fn defaults_for(generation: &VerifiedGeneration) -> Self {
@@ -763,6 +818,19 @@ impl Plan {
                 }
             })
             .collect();
+        let group_by_agent = generation
+            .catalog
+            .agents
+            .iter()
+            .filter(|agent| installed.contains(agent.id.as_str()))
+            .filter(|agent| matches!(agent.activation, Some(Activation::Checkbox { .. })))
+            .map(|agent| {
+                (
+                    agent.id.clone(),
+                    Group::for_agent(&agent.id, agent.category.as_deref()),
+                )
+            })
+            .collect();
         Self {
             valid: true,
             schema_version: 1,
@@ -775,6 +843,8 @@ impl Plan {
             uninstall_cleanup: false,
             log_level: LogLevel::Debug,
             entries,
+            groups: BTreeMap::new(),
+            group_by_agent,
             runtime_fences: BTreeMap::new(),
         }
     }
@@ -1015,7 +1085,7 @@ impl Plan {
             .iter()
             .map(|entry| (entry.id.as_str(), entry.result))
             .collect();
-        let entries = generation
+        let entries: Vec<_> = generation
             .catalog
             .agents
             .iter()
@@ -1056,6 +1126,7 @@ impl Plan {
                         _ => "unstable",
                     },
                     category: agent.category.clone().unwrap_or_default(),
+                    group: Group::for_agent(&agent.id, agent.category.as_deref()),
                     order: agent.order.unwrap_or(i32::MAX),
                     applicability,
                     title: agent.title.clone().unwrap_or(crate::catalog::LocaleMap {
@@ -1097,9 +1168,15 @@ impl Plan {
                 })
             })
             .collect();
+        let has_cluster = entries.iter().any(|entry| entry.group == Group::Cluster);
         SettingsProjection {
             startup: self.startup,
             configured_startup: self.configured_startup.unwrap_or(self.startup),
+            groups: Group::ALL
+                .into_iter()
+                .filter(|group| *group != Group::Cluster || has_cluster)
+                .map(|group| (group, self.group_enabled(group)))
+                .collect(),
             entries,
         }
     }
@@ -1139,7 +1216,7 @@ impl Plan {
         if agent.id == "launcher" {
             return crate::launcher_config::derived_with_original_bindings(
                 &entry.config,
-                entry.enabled,
+                self.selected(entry),
                 &self.generation_id,
                 &self.catalog_sha256,
             );
@@ -1186,14 +1263,18 @@ fn canonical_bytes(plan: &Plan) -> Result<Vec<u8>, String> {
             )
         })
         .collect();
-    let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
+    let mut document = serde_json::json!({
         "schemaVersion": 2,
         "userRevision": 0,
         "fieldRevisions": {},
         "startup": plan.configured_startup.unwrap_or(plan.startup),
         "agents": agents,
-    }))
-    .map_err(|error| error.to_string())?;
+    });
+    if !plan.groups.is_empty() {
+        document["groups"] =
+            serde_json::to_value(&plan.groups).map_err(|error| error.to_string())?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -1315,6 +1396,50 @@ fn resource_config_projection(
 mod tests {
     use super::test_fixtures::settings_generation;
     use super::*;
+
+    #[test]
+    fn section_off_keeps_a_selected_row_but_only_the_open_section_allows_injection() {
+        let generation = settings_generation();
+        let mut defaults = Plan::initial_defaults(&generation);
+        assert!(!defaults.profile(&generation).groups.contains_key(&Group::Cluster));
+        assert!(!defaults.profile(&generation).entries[0].values["enabled"]
+            .as_bool()
+            .unwrap());
+        defaults.groups.insert(Group::Vehicle, true);
+        assert!(defaults
+            .enabled_ids_for_process("com.qinggan.systemservice", &generation.catalog)
+            .is_empty());
+        defaults.groups.insert(Group::Vehicle, false);
+        defaults
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == "forced-ev")
+            .unwrap()
+            .enabled = true;
+        let raw: serde_json::Value =
+            serde_json::from_slice(&canonical_bytes(&defaults).unwrap()).unwrap();
+        assert!(Group::ALL
+            .into_iter()
+            .filter(|group| *group != Group::Cluster)
+            .all(|group| raw["groups"][group.id()] == false));
+        assert!(!raw["groups"].as_object().unwrap().contains_key("cluster"));
+        for enabled in [false, true] {
+            let mut raw = raw.clone();
+            raw["groups"]["vehicle"] = enabled.into();
+            let plan = validate(&generation, &serde_json::to_vec(&raw).unwrap());
+            assert!(plan.valid);
+            let profile = serde_json::to_value(plan.profile(&generation)).unwrap();
+            assert_eq!(profile["groups"]["vehicle"], enabled);
+            assert_eq!(profile["entries"][0]["group"], "vehicle");
+            assert_eq!(profile["entries"][0]["values"]["enabled"], true);
+            let sources =
+                plan.enabled_ids_for_process("com.qinggan.systemservice", &generation.catalog);
+            assert_eq!(sources.iter().any(|id| id == "forced-ev"), enabled);
+            let settings =
+                plan.enabled_ids_for_process("com.qinggan.app.setting", &generation.catalog);
+            assert!(settings.iter().any(|id| id == "settings"));
+        }
+    }
 
     #[test]
     fn canonical_keyboard_normalization_reaches_only_one_java_agent() {

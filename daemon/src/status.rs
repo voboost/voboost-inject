@@ -2366,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn current_signed_beta1_inventory_fits_resident_budget() {
+    fn current_beta1_inventory_fits_resident_budget() {
         use sha2::Digest;
         let bytes = include_bytes!("../tests/fixtures/current-endpoint197-beta1-catalog.json");
         let budget: Value = serde_json::from_slice(include_bytes!(

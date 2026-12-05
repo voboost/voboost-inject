@@ -2186,13 +2186,18 @@ fn bootstrap_core_module_and_artifact_roles_share_exact_use_time_reader() {
 }
 
 #[test]
-fn uninstall_freeze_removes_generation_ready_and_leaves_no_transaction() {
+fn uninstall_freeze_retires_staging_but_keeps_the_active_generation() {
     let zones = test_support::zones();
     test_support::stage_variant(&zones.store, 1);
+    let active = install_staged_generation_without_pointer(&zones.store);
+    zones.store.activate_pointer(&active.id).unwrap();
+    test_support::stage_variant(&zones.store, 2);
     assert!(zones.store.incoming_marker().exists());
     zones.store.freeze_for_uninstall().unwrap();
-    assert!(!zones.store.incoming_marker().exists());
+    assert!(!zones.store.incoming.exists());
+    assert_eq!(zones.store.active().unwrap().id, active.id);
     assert!(zones.store.read_activation_journal().unwrap().is_none());
+    zones.store.freeze_for_uninstall().unwrap();
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use voboost_contract::domain_core::domain_operation::{
     AbsenceChecks, AbsenceStartup, AuthenticatedReport, DomainOperationReport, InstalledEvidence,
     Operation, Outcome, Phase, ResidentRestore,
@@ -321,9 +321,24 @@ fn retained_uninstall_states_preserve_exact_export_contract() {
     let key = SigningKey::from_bytes(&[74; 32]);
     for status in ["pending", "restored", "completed"] {
         match status {
-            "restored" => dir
-                .write_atomic(UNINSTALL_REPORT, &report.sign(&key).unwrap(), 0o600)
-                .unwrap(),
+            "restored" => {
+                let delivery = pending_delivery(&store, request).unwrap();
+                assert_eq!(
+                    delivery.request,
+                    dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap()
+                );
+                let header = cluster_wire::NetworkHeader::parse(&delivery.header).unwrap();
+                assert_eq!(header.files, state.pending.as_ref().unwrap().files);
+                let mut foreign = request.clone();
+                foreign.challenge = "0".repeat(64);
+                let receipt = report.sign(&key).unwrap();
+                assert!(import_preparation(&store, &foreign, &receipt).is_err());
+                let wrong_signer = report.sign(&SigningKey::from_bytes(&[12; 32])).unwrap();
+                assert!(import_preparation(&store, request, &wrong_signer).is_err());
+                assert!(!dir.entry_exists(UNINSTALL_REPORT).unwrap());
+                import_preparation(&store, request, &receipt).unwrap();
+                import_preparation(&store, request, &receipt).unwrap();
+            }
             "completed" => {
                 report.report.phase = Phase::Complete;
                 report.report.outcome = Outcome::Completed;
@@ -343,12 +358,28 @@ fn retained_uninstall_states_preserve_exact_export_contract() {
         }
         let expected = format!(
             "{{\"schemaVersion\":1,\"state\":\"{status}\",\"request\":{},\"qnxPublicKey\":\"{}\",\"pairId\":\"{}\",\"authorityEpoch\":\"{}\",\"releaseManifestSha256\":\"{}\",\"catalogSha256\":\"{}\",\"androidPublicKey\":\"{}\",\"signedRequestHex\":\"{}\"}}\n",
-            serde_json::to_string(request).unwrap(), provision.qnx_public_key,
-            provision.pair_id, provision.authority_epoch,
-            request.release_manifest_sha256.as_ref().unwrap(), request.catalog_sha256, provision.android_public_key, hex::encode(dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap())
+            serde_json::to_string(request).unwrap(),
+            provision.qnx_public_key,
+            provision.pair_id,
+            provision.authority_epoch,
+            request.release_manifest_sha256.as_ref().unwrap(),
+            request.catalog_sha256,
+            provision.android_public_key,
+            hex::encode(dir.read_trusted(REQUEST_FILE, 65536, 0o600).unwrap())
         );
         assert_eq!(desktop(&store).unwrap(), expected.as_bytes(), "{status}");
+        let product = store.path.parent().unwrap();
+        assert_eq!(
+            voboost_shared::cluster_mailbox::verified_uninstall_absence(product).unwrap(),
+            status == "completed",
+        );
     }
+    dir.write_atomic(FINAL_REPORT, b"invalid signed receipt", 0o600)
+        .unwrap();
+    assert!(
+        voboost_shared::cluster_mailbox::verified_uninstall_absence(store.path.parent().unwrap())
+            .is_err()
+    );
 }
 
 #[test]
