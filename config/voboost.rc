@@ -59,7 +59,7 @@ service voboost-system-update /data/voboost/voboost-restore --product-system-upd
     capabilities DAC_READ_SEARCH DAC_OVERRIDE SYS_ADMIN
     class late_start
     user root
-    group root
+    group root readproc
     disabled
     oneshot
     seclabel u:r:voboost_restore:s0
@@ -116,11 +116,12 @@ on post-fs-data
 
 on property:voboost.relabel.ready=1
     start voboost-install
-    # A restore continuation is admitted only when operation.json names the
-    # exact restore WAL. Starting the disabled oneshot is inert in steady state
-    # and gives init sole ownership after either restore reboot.
-    start voboost-restore
     start voboost-daemon
+
+# Restore continuation checks package and overlay registrations on both boots.
+# Wait for Android services and for the trusted operation files to be relabeled.
+on property:sys.boot_completed=1 && property:voboost.relabel.ready=1
+    start voboost-restore
 
 on property:sys.boot_completed=1
     # Package Manager is ready to prove overlay absence. The signed resume
@@ -133,7 +134,7 @@ service voboost-daemon /data/voboost/voboost-daemon
     user root
     # Inventory hidepid=2 procfs without ptrace checks for every foreign task.
     # SELinux still controls candidate cmdline and process identity reads.
-    group root readproc
+    group root readproc inet
     disabled
     seclabel u:r:voboost:s0
     writepid /data/voboost/run/daemon.pid
@@ -153,7 +154,8 @@ service voboost-inject /data/voboost/voboost-inject
     user root
     # Inventory hidepid=2 procfs without ptrace checks for every foreign task.
     # SELinux still controls candidate cmdline and process identity reads.
-    group root readproc
+    # The native QNX removal finalizer opens a fixed TCP connection.
+    group root readproc inet
     disabled
     seclabel u:r:voboost:s0
     writepid /data/voboost/run/inject.pid

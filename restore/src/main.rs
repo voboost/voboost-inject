@@ -6,6 +6,9 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use voboost_contract::domain_core::qnx_pairing::{
+    InstallCompletion, INSTALL_COMPLETION_FILE, INSTALL_RECOVERY_DIRECTORY, MAX_INSTALL_COMPLETION,
+};
 use voboost_contract::resource_none_helper;
 use voboost_shared::diagnostic_log::{
     self, Level as DiagnosticLevel, Service as DiagnosticService,
@@ -494,6 +497,26 @@ fn persist(paths: &Paths, journal: &Journal, lease: &OperationLease) -> Result<(
     lease.publish(&restore_operation_document(journal, None)?)
 }
 
+fn publish_restore_request_projection(
+    journal: &Journal,
+    lease: &OperationLease,
+) -> Result<(), String> {
+    let running = restore_operation_document(journal, None)?;
+    if let Some(failed) = lease.read_live_projection()?.filter(|value| value.outcome == "failed") {
+        if !failed.authorizes(Operation::Restore, &journal.transaction_id)
+            || failed.phase != running.phase
+            || failed.reboot_count != running.reboot_count
+            || failed.status_sequence != (journal.phase as u64 + 1) * 3
+        {
+            return Err("failed restore projection differs from the admitted journal".into());
+        }
+        // The failed projection occupies the last sequence for this phase.
+        // Keep it visible until the retry durably advances to the next phase.
+        return lease.verify_owner();
+    }
+    lease.publish(&running)
+}
+
 fn restore_operation_document(
     journal: &Journal,
     failure: Option<&str>,
@@ -967,6 +990,54 @@ fn verify_live_product_closure(paths: &Paths, manifest: &Manifest) -> Result<(),
     Ok(())
 }
 
+fn restore_recovery_entries(recovery: &secure_fs::Directory) -> Result<Vec<String>, String> {
+    // The product retains one independent Cluster installation handoff here.
+    let mut names = recovery.entry_names_bounded(2).map_err(|e| e.to_string())?;
+    if let Some(index) = names
+        .iter()
+        .position(|name| name == INSTALL_RECOVERY_DIRECTORY)
+    {
+        let handoff = recovery
+            .open_child(INSTALL_RECOVERY_DIRECTORY)
+            .and_then(|handoff| {
+                handoff.validate_owner_mode(
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                    0o700,
+                )?;
+                Ok(handoff)
+            })
+            .map_err(|e| format!("verify retained Cluster installation directory: {e}"))?;
+        for transaction in handoff.entry_names_bounded(1).map_err(|e| e.to_string())? {
+            if hex(&transaction).is_err() {
+                return Err("invalid retained Cluster installation transaction".into());
+            }
+            let directory = handoff
+                .open_child(&transaction)
+                .map_err(|e| e.to_string())?;
+            directory
+                .validate_owner_mode(
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                    0o700,
+                )
+                .map_err(|e| e.to_string())?;
+            let receipt = directory
+                .read_trusted(INSTALL_COMPLETION_FILE, MAX_INSTALL_COMPLETION, 0o600)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        "Cluster installation has not completed".into()
+                    } else {
+                        format!("read retained Cluster installation completion: {error}")
+                    }
+                })?;
+            InstallCompletion::parse_for_transaction(&receipt, &transaction)?;
+        }
+        names.remove(index);
+    }
+    Ok(names)
+}
+
 /// Publish a complete Prepare directory atomically from private run staging.
 /// Interrupted mkdir/write cuts stay outside the recovery transaction namespace.
 fn stage_prepare(
@@ -976,6 +1047,12 @@ fn stage_prepare(
 ) -> Result<(), String> {
     guard.verify_owner()?;
     let root = secure_fs::Directory::open(root_path).map_err(|e| e.to_string())?;
+    let recovery = root
+        .open_or_create_private_child("recovery")
+        .map_err(|e| e.to_string())?;
+    if !restore_recovery_entries(&recovery)?.is_empty() {
+        return Err("restore recovery namespace changed before Prepare publication".into());
+    }
     let run = root.open_child("run").map_err(|e| e.to_string())?;
     run.validate_owner_mode(
         unsafe { libc::geteuid() },
@@ -1007,14 +1084,7 @@ fn stage_prepare(
     {
         return Err("restore Prepare staging differs before publication".into());
     }
-    let recovery = root
-        .open_or_create_private_child("recovery")
-        .map_err(|e| e.to_string())?;
-    if !recovery
-        .entry_names_bounded(1)
-        .map_err(|e| e.to_string())?
-        .is_empty()
-    {
+    if !restore_recovery_entries(&recovery)?.is_empty() {
         return Err("restore recovery namespace changed before Prepare publication".into());
     }
     guard.verify_owner()?;
@@ -1045,7 +1115,7 @@ fn reconcile_unleased_prepare(
             0o700,
         )
         .map_err(|e| e.to_string())?;
-    let names = recovery.entry_names_bounded(2).map_err(|e| e.to_string())?;
+    let names = restore_recovery_entries(&recovery)?;
     if names.is_empty() {
         return Ok(None);
     }
@@ -2783,7 +2853,7 @@ fn run(
         return Err("restore WAL changed before lease acquisition".into());
     }
     if let Some(request) = request {
-        persist(&paths, &journal, &lease)?;
+        publish_restore_request_projection(&journal, &lease)?;
         reply.publish_with(Some(&journal.transaction_id), None, |transaction, error| {
             request::publish(request, transaction, error)
         })?;
@@ -3517,6 +3587,104 @@ mod tests {
     }
 
     #[test]
+    fn restore_prepare_coexists_with_the_retained_cluster_install_handoff() {
+        let (root, journal, authority) = orphan_fixture();
+        let recovery = root.path().join("recovery");
+        let transaction = recovery.join(&journal.transaction_id);
+        fs::remove_file(transaction.join("restore-journal.json")).unwrap();
+        fs::remove_dir(&transaction).unwrap();
+        let handoff = recovery.join(INSTALL_RECOVERY_DIRECTORY);
+        fs::create_dir(&handoff).unwrap();
+        fs::set_permissions(&handoff, fs::Permissions::from_mode(0o700)).unwrap();
+        let transaction_id = "c".repeat(64);
+        let cluster = handoff.join(&transaction_id);
+        fs::create_dir(&cluster).unwrap();
+        fs::set_permissions(&cluster, fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = voboost_contract::domain_core::ascii_json(&InstallCompletion {
+            schema_version: 1,
+            android_transaction_id: transaction_id,
+            cluster_transaction_id: "d".repeat(64),
+            release_manifest_sha256: journal.product_manifest_sha256.clone(),
+            pair_id: "e".repeat(64),
+            boot_id: "f".repeat(64),
+        })
+        .unwrap();
+        let completion = cluster.join(INSTALL_COMPLETION_FILE);
+        fs::write(&completion, &receipt).unwrap();
+        fs::set_permissions(&completion, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::create_dir(root.path().join("run")).unwrap();
+        fs::set_permissions(root.path().join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = operation_contract::GenerationGuard::acquire_in(root.path()).unwrap();
+
+        assert_eq!(
+            reconcile_unleased_prepare(root.path(), &journal, &authority, &guard).unwrap(),
+            None
+        );
+        stage_prepare(root.path(), &journal, &guard).unwrap();
+        assert_eq!(
+            reconcile_unleased_prepare(root.path(), &journal, &authority, &guard).unwrap(),
+            Some(journal)
+        );
+        assert_eq!(fs::read(completion).unwrap(), receipt);
+    }
+
+    #[test]
+    fn restore_prepare_rejects_a_symlink_or_an_unrelated_recovery_sibling() {
+        for name in [INSTALL_RECOVERY_DIRECTORY, "unknown"] {
+            let (root, journal, authority) = orphan_fixture();
+            let recovery = root.path().join("recovery");
+            let transaction = recovery.join(&journal.transaction_id);
+            fs::remove_file(transaction.join("restore-journal.json")).unwrap();
+            fs::remove_dir(&transaction).unwrap();
+            let sibling = recovery.join(name);
+            let external = root.path().join("external");
+            fs::create_dir(&external).unwrap();
+            fs::write(external.join("receipt"), b"never follow").unwrap();
+            std::os::unix::fs::symlink(&external, &sibling).unwrap();
+            fs::create_dir(root.path().join("run")).unwrap();
+            fs::set_permissions(root.path().join("run"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let guard = operation_contract::GenerationGuard::acquire_in(root.path()).unwrap();
+
+            assert!(reconcile_unleased_prepare(root.path(), &journal, &authority, &guard).is_err());
+            assert!(stage_prepare(root.path(), &journal, &guard).is_err());
+            assert!(fs::symlink_metadata(sibling).unwrap().is_symlink());
+            assert_eq!(fs::read(external.join("receipt")).unwrap(), b"never follow");
+        }
+    }
+
+    #[test]
+    fn restore_prepare_waits_for_pending_cluster_installation() {
+        let (root, journal, authority) = orphan_fixture();
+        let recovery = root.path().join("recovery");
+        let transaction = recovery.join(&journal.transaction_id);
+        fs::remove_file(transaction.join("restore-journal.json")).unwrap();
+        fs::remove_dir(&transaction).unwrap();
+        let handoff = recovery.join(INSTALL_RECOVERY_DIRECTORY);
+        fs::create_dir(&handoff).unwrap();
+        fs::set_permissions(&handoff, fs::Permissions::from_mode(0o700)).unwrap();
+        let cluster = handoff.join("c".repeat(64));
+        fs::create_dir(&cluster).unwrap();
+        fs::set_permissions(&cluster, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(root.path().join("run")).unwrap();
+        fs::set_permissions(root.path().join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = operation_contract::GenerationGuard::acquire_in(root.path()).unwrap();
+
+        for result in [
+            reconcile_unleased_prepare(root.path(), &journal, &authority, &guard).map(|_| ()),
+            stage_prepare(root.path(), &journal, &guard),
+        ] {
+            assert_eq!(
+                result.unwrap_err(),
+                "Cluster installation has not completed"
+            );
+        }
+        assert!(!root.path().join("run/restore-prepare").exists());
+        assert!(!transaction.exists());
+        assert!(cluster.is_dir());
+    }
+
+    #[test]
     fn exact_unleased_prepare_is_adopted_without_cleanup_under_idle_barrier() {
         let (root, journal, authority) = orphan_fixture();
         let mut current = journal.clone();
@@ -4041,6 +4209,32 @@ mod tests {
                     >= 2
             );
         }
+    }
+
+    #[test]
+    fn an_explicit_retry_keeps_the_failed_projection_until_restore_advances() {
+        let (root, mut journal, _) = orphan_fixture();
+        journal.phase = Phase::RestoreRuntimeApply;
+        journal.second_boot_id = Some(operation_boot_id().unwrap());
+        journal.patched_policy = Some(journal.pristine_policy.clone());
+        let running = restore_operation_document(&journal, None).unwrap();
+        let journal_path = root.path().join(&running.journal);
+        fs::write(&journal_path, json(&journal).unwrap()).unwrap();
+        let lease = OperationLease::acquire_in(root.path(), running.clone()).unwrap();
+        publish_restore_request_projection(&journal, &lease).unwrap();
+        let failed = restore_operation_document(&journal, Some("PackageManager unavailable")).unwrap();
+        lease.publish(&failed).unwrap();
+        drop(lease);
+
+        let lease = OperationLease::acquire_in(root.path(), running).unwrap();
+        publish_restore_request_projection(&journal, &lease).unwrap();
+        assert_eq!(lease.read_live_projection().unwrap(), Some(failed));
+
+        journal.phase = Phase::RestoreRebootSecond;
+        fs::write(&journal_path, json(&journal).unwrap()).unwrap();
+        let next = restore_operation_document(&journal, None).unwrap();
+        lease.publish(&next).unwrap();
+        assert_eq!(lease.read_live_projection().unwrap(), Some(next));
     }
 
     #[test]

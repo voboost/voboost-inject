@@ -5,7 +5,9 @@ use voboost_shared::diagnostic_log::{
 };
 
 use voboost_contract::resource_none_helper;
+use voboost_contract::domain_core::qnx_pairing::{InstallSetup, INSTALL_SETUP_FILE, MAX_INSTALL_SETUP};
 mod acceptance;
+mod cluster;
 mod contract;
 use voboost_shared::fixed_process;
 use voboost_shared::owned_overlay::Variant;
@@ -57,8 +59,8 @@ const SIGNATURE_TRAILER_BYTES: usize = 80;
 const MAX_SELF_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INSTALL_JOURNAL_BYTES: usize = 64 * 1024;
 const MAX_TERMINAL_INTENT_BYTES: usize = 4096;
-// 1024 signed artifacts, the manifest pair, and staging.json.
-const MAX_STAGING_ENTRIES: usize = voboost_contract::release::MAX_ARTIFACTS + 3;
+// Signed artifacts, the manifest pair, staging.json and optional private QNX setup.
+const MAX_STAGING_ENTRIES: usize = voboost_contract::release::MAX_ARTIFACTS + 4;
 
 struct RetainedDirectory {
     path: PathBuf,
@@ -534,6 +536,7 @@ fn run_device_transaction(failure_transaction_id: &mut Option<String>) -> Result
     // operation lease. A competing install/update can therefore never race
     // root authority ahead of its WAL.
     create_root_document()?;
+    cluster::retain(Path::new(ROOT), &transaction_id, &descriptor, &captured)?;
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|error| format!("read install startup boot ID: {error}"))?;
     if mount_policy_transaction::consume_startup(
@@ -1793,11 +1796,16 @@ fn verify_inventory_root(
     staging: &StagingRoot,
     descriptor: &InstallDescriptor,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let expected = staging_inventory_names(descriptor);
-    if expected.len() > MAX_STAGING_ENTRIES || staging.entry_names()? != expected {
+    let actual = staging.entry_names()?;
+    let cluster_setup = actual.contains(INSTALL_SETUP_FILE);
+    let mut expected = staging_inventory_names(descriptor);
+    if cluster_setup && descriptor.artifacts.iter().any(|item| item.role == voboost_contract::release::ArtifactRole::QnxDaemon) {
+        expected.insert(INSTALL_SETUP_FILE.into());
+    }
+    if actual != expected {
         return Err("install staging inventory is not closed".to_string());
     }
-    let captured = capture_verified_inventory(staging, descriptor)?;
+    let captured = capture_verified_inventory(staging, descriptor, cluster_setup)?;
     staging.verify_named_identity()?;
     Ok(captured)
 }
@@ -1817,6 +1825,7 @@ fn staging_inventory_names(descriptor: &InstallDescriptor) -> BTreeSet<String> {
 fn capture_verified_inventory(
     staging: &StagingRoot,
     descriptor: &InstallDescriptor,
+    cluster_setup: bool,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut captured = BTreeMap::new();
     captured.insert(
@@ -1872,6 +1881,17 @@ fn capture_verified_inventory(
         || staging_descriptor.manifest_sha256 != descriptor.digest()?
     {
         return Err("staging.json differs from product authority".to_string());
+    }
+    if cluster_setup {
+        let bytes = staging.read(INSTALL_SETUP_FILE, MAX_INSTALL_SETUP)?;
+        let setup = InstallSetup::parse(&bytes, transaction, &staging_descriptor.manifest_sha256)?;
+        setup.provision.validate_roles(&[
+            &AGENT_CATALOG_PUBLIC_KEY,
+            &RELEASE_CATALOG_PUBLIC_KEY,
+            &NATIVE_EXECUTABLE_PUBLIC_KEY,
+            &RESTORE_PUBLIC_KEY,
+        ])?;
+        captured.insert(INSTALL_SETUP_FILE.into(), bytes);
     }
     for artifact in &descriptor.artifacts {
         let maximum = usize::try_from(artifact.size)
@@ -3262,7 +3282,7 @@ mod tests {
 
     #[test]
     fn staging_root_rejects_empty_deep_wide_link_and_special_entries_before_capture() {
-        assert_eq!(MAX_STAGING_ENTRIES, 1024 + 3);
+        assert_eq!(MAX_STAGING_ENTRIES, 1024 + 4);
         let (_root, staging, expected) = immediate_staging_fixture();
         let retained = StagingRoot::open(&staging).unwrap();
         assert_eq!(retained.entry_names().unwrap(), expected);
@@ -3401,7 +3421,11 @@ mod tests {
         assert!(!rc.contains("/sys/fs/selinux/enforce"));
         assert!(rc.contains("service voboost-relabel /data/voboost/voboost-selinux --relabel"));
         assert!(rc.contains("on property:voboost.relabel.ready=1\n    start voboost-install"));
-        assert!(rc.contains("    start voboost-restore\n    start voboost-daemon"));
+        assert!(rc.contains("    start voboost-install\n    start voboost-daemon\n"));
+        assert!(rc.contains(
+            "on property:sys.boot_completed=1 && property:voboost.relabel.ready=1\n    start voboost-restore\n"
+        ));
+        assert_eq!(rc.matches("\n    start voboost-restore\n").count(), 1);
         assert!(rc.contains("    seclabel u:r:voboost_relabel:s0"));
         let restore = rc
             .split("service voboost-restore ")

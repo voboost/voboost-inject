@@ -12,6 +12,7 @@ use std::time::Duration;
 use voboost_contract::operation::{read_active_in, Operation, OperationLease};
 use voboost_contract::product_update::{
     system_rollback_context, ProductActivationClass, ProductUpdateJournal, ProductUpdatePhase,
+    UNINSTALL_INVENTORY_MEMBERS,
 };
 use voboost_contract::runtime_owner::MAX_NATIVE_EXECUTABLE_BYTES;
 use voboost_contract::system_update::{
@@ -53,7 +54,6 @@ impl Authority {
                     "recovery/{}/product-proposal.json",
                     descriptor.transaction_id
                 )
-            || !descriptor.phase.starts_with("update-product-system-")
         {
             return Err("product system helper operation authority is invalid".into());
         }
@@ -65,8 +65,14 @@ impl Authority {
             .read_trusted(JOURNAL, 1024 * 1024, 0o600)
             .map_err(|error| error.to_string())?;
         let journal = ProductUpdateJournal::parse(&bytes)?;
+        let phase = serde_json::to_value(journal.phase).map_err(|error| error.to_string())?;
+        let phase = phase
+            .as_str()
+            .ok_or("product helper phase is not a string")?;
+        let system_phase = journal.system_plan && phase.starts_with("system-");
         if journal.candidate.transaction_id != descriptor.transaction_id
-            || !journal.system_plan
+            || descriptor.phase != format!("update-product-{phase}")
+            || (!system_phase && !journal.may_publish_uninstall_inventory())
             || descriptor.journal_sha256 != sha256(&bytes)
         {
             return Err("product system helper WAL differs from operation authority".into());
@@ -102,6 +108,11 @@ impl Authority {
 pub fn run() -> Result<(), String> {
     let (authority, lease) = Authority::load()?;
     let phase = authority.journal.phase;
+    if authority.journal.may_publish_uninstall_inventory()
+        && phase != ProductUpdatePhase::SystemPostReboot
+    {
+        return publish_uninstall_members(&authority, &lease);
+    }
     if phase == ProductUpdatePhase::SystemPostReboot {
         let recovery = Directory::open(&authority.recovery).map_err(|error| error.to_string())?;
         match recovery.read_trusted(SYSTEM_FAILURE_ACK, MAX_SYSTEM_ACK_BYTES, 0o600) {
@@ -137,7 +148,81 @@ pub fn run() -> Result<(), String> {
         lease.verify_owner()?;
         return Err(error);
     }
+    if phase == ProductUpdatePhase::SystemPostReboot {
+        return publish_uninstall_members(&authority, &lease);
+    }
     Ok(())
+}
+
+fn publish_uninstall_members(authority: &Authority, lease: &OperationLease) -> Result<(), String> {
+    if matches!(
+        authority.journal.phase,
+        ProductUpdatePhase::NativePostReboot | ProductUpdatePhase::SystemPostReboot
+    ) && authority.journal.post_reboot_boot_id.as_deref() != Some(current_boot_id()?.as_str())
+    {
+        return Err("uninstall inventory requested on a different boot".into());
+    }
+    let root = Directory::open(Path::new(ROOT)).map_err(|error| error.to_string())?;
+    let candidate = root
+        .open_child("install")
+        .and_then(|directory| directory.open_child(&authority.tx))
+        .and_then(|directory| directory.open_child("complete-candidate"))
+        .map_err(|error| format!("open verified inventory candidate: {error}"))?;
+    let manifest = rollback_manifest(&candidate)?;
+    if manifest.digest()? != authority.journal.candidate.manifest_sha256
+        || manifest.release_identity != authority.journal.candidate.release_identity
+    {
+        return Err("uninstall inventory candidate differs from the product WAL".into());
+    }
+    let previous = Directory::open(&authority.previous).map_err(|error| error.to_string())?;
+    let inventory = previous
+        .read_trusted("install-inventory.next", 64 * 1024, 0o600)
+        .map_err(|error| format!("read prepared installed state: {error}"))?;
+    let [artifacts, baseline, policy, state, init] =
+        UNINSTALL_INVENTORY_MEMBERS.map(|(name, _, _)| {
+            previous
+                .read_trusted(name, MAX_DOCUMENT, 0o600)
+                .map_err(|error| format!("read prepared uninstall member {name}: {error}"))
+        });
+    let (artifacts, baseline, policy, state, init) =
+        (artifacts?, baseline?, policy?, state?, init?);
+    let committed = voboost_shared::uninstall_contract::parse_committed_contract(
+        &inventory, &artifacts, &baseline, &policy, &state, &init,
+    )?;
+    if committed.inventory.version != manifest.release_identity
+        || committed.artifacts.native.manifest.sha256 != authority.journal.candidate.manifest_sha256
+    {
+        return Err("prepared uninstall inventory differs from signed candidate".into());
+    }
+    let uninstall = root
+        .open_child("uninstall")
+        .map_err(|error| error.to_string())?;
+    let system = uninstall
+        .open_child("system")
+        .map_err(|error| error.to_string())?;
+    for ((_, subdirectory, name), bytes) in UNINSTALL_INVENTORY_MEMBERS
+        .into_iter()
+        .zip([artifacts, baseline, policy, state, init])
+    {
+        lease.verify_owner()?;
+        let directory = if subdirectory.is_empty() {
+            &uninstall
+        } else {
+            &system
+        };
+        if directory
+            .read_trusted(name, MAX_DOCUMENT, 0o600)
+            .ok()
+            .as_deref()
+            == Some(bytes.as_slice())
+        {
+            continue;
+        }
+        directory
+            .write_atomic(name, &bytes, 0o600)
+            .map_err(|error| format!("publish uninstall member {name}: {error}"))?;
+    }
+    lease.verify_owner()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,29 +945,67 @@ fn verify_enforcing() -> Result<(), String> {
         .ok_or_else(|| "SELinux is not enforcing".into())
 }
 
+fn invalid_observation(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
 fn verify_daemon_domain() -> Result<(), String> {
-    let pid = read_exact(
+    wait_for_daemon_domain(Duration::from_secs(3), observe_daemon_domain)
+}
+
+fn wait_for_daemon_domain(
+    budget: Duration,
+    mut observe: impl FnMut() -> std::io::Result<()>,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match observe() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock
+                ) && std::time::Instant::now() < deadline =>
+            {
+                // The owner may still be publishing its PID or may have just exited.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn observe_daemon_domain() -> std::io::Result<()> {
+    let pid = read_daemon_pid(
         &Path::new(ROOT)
             .join("run")
             .join(voboost_contract::runtime_owner::OWNER_PID_NAME),
-        64,
-        0o600,
     )?;
-    let pid = std::str::from_utf8(&pid)
-        .map_err(|_| "daemon pidfile is not UTF-8")?
-        .strip_suffix('\n')
-        .ok_or("daemon pidfile lacks newline")?;
-    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) || pid == "0" {
-        return Err("daemon pidfile is invalid".into());
-    }
-    let context = read_attribute(
+    let context = read_verified(
         &Path::new("/proc").join(pid).join("attr/current"),
         256,
         0o666,
+        FileRead::Attribute,
     )?;
     (context == b"u:r:voboost:s0\0" || context == b"u:r:voboost:s0\n")
         .then_some(())
-        .ok_or_else(|| "daemon is not running in voboost".into())
+        .ok_or_else(|| invalid_observation("daemon is not running in voboost"))
+}
+
+fn read_daemon_pid(path: &Path) -> std::io::Result<String> {
+    let bytes = read_verified(path, 64, 0o600, FileRead::Pid)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| invalid_observation("daemon pidfile is not UTF-8"))?;
+    let pid = text.strip_suffix('\n').unwrap_or(text);
+    if !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || !pid.parse::<i32>().is_ok_and(|value| value > 0)
+    {
+        return Err(invalid_observation("daemon pidfile is invalid"));
+    }
+    if text == pid {
+        return Err(pid_publication_pending(path));
+    }
+    Ok(pid.to_owned())
 }
 
 fn verify_file(path: &Path, maximum: usize, mode: u32, digest: &str) -> Result<(), String> {
@@ -893,59 +1016,85 @@ fn verify_file(path: &Path, maximum: usize, mode: u32, digest: &str) -> Result<(
 }
 
 fn read_exact(path: &Path, maximum: usize, mode: u32) -> Result<Vec<u8>, String> {
-    read_verified(path, maximum, mode, true)
+    read_verified(path, maximum, mode, FileRead::Exact).map_err(|error| error.to_string())
 }
 
 fn read_attribute(path: &Path, maximum: usize, mode: u32) -> Result<Vec<u8>, String> {
     // procfs and selinuxfs expose these attributes as streams with st_size=0.
-    read_verified(path, maximum, mode, false)
+    read_verified(path, maximum, mode, FileRead::Attribute).map_err(|error| error.to_string())
+}
+
+fn pid_publication_pending(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!(
+            "{} has not finished publishing the daemon PID",
+            path.display()
+        ),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileRead {
+    Exact,
+    Attribute,
+    Pid,
 }
 
 fn read_verified(
     path: &Path,
     maximum: usize,
     mode: u32,
-    exact_length: bool,
-) -> Result<Vec<u8>, String> {
+    read: FileRead,
+) -> std::io::Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| format!("open {}: {error}", path.display()))?;
-    let before = file.metadata().map_err(|error| error.to_string())?;
-    if !before.is_file()
-        || before.nlink() != 1
-        || before.permissions().mode() & 0o7777 != mode
-        || (exact_length && before.len() == 0)
-        || before.len() > maximum as u64
-        || (cfg!(target_os = "android") && (before.uid() != 0 || before.gid() != 0))
-    {
-        return Err(format!("{} has a foreign identity", path.display()));
-    }
+        .map_err(|error| {
+            std::io::Error::new(error.kind(), format!("open {}: {error}", path.display()))
+        })?;
+    let verify_identity = |metadata: &fs::Metadata| {
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.permissions().mode() & 0o7777 != mode
+            || (read == FileRead::Exact && metadata.len() == 0)
+            || metadata.len() > maximum as u64
+            || (cfg!(target_os = "android") && (metadata.uid() != 0 || metadata.gid() != 0))
+        {
+            return Err(invalid_observation(format!(
+                "{} has a foreign identity",
+                path.display()
+            )));
+        }
+        Ok(())
+    };
+    let before = file.metadata()?;
+    verify_identity(&before)?;
     let mut bytes = Vec::with_capacity(before.len() as usize);
     Read::by_ref(&mut file)
         .take(maximum as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    let after = file.metadata().map_err(|error| error.to_string())?;
+        .read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    verify_identity(&after)?;
+    if (before.dev(), before.ino()) != (after.dev(), after.ino()) || bytes.len() > maximum {
+        return Err(invalid_observation(format!(
+            "{} has a foreign identity",
+            path.display()
+        )));
+    }
     if bytes.is_empty()
-        || bytes.len() > maximum
-        || (exact_length && bytes.len() as u64 != before.len())
-        || (
-            before.dev(),
-            before.ino(),
-            before.len(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (
-            after.dev(),
-            after.ino(),
-            after.len(),
-            after.ctime(),
-            after.ctime_nsec(),
-        )
+        || (read != FileRead::Attribute && bytes.len() as u64 != before.len())
+        || (before.len(), before.ctime(), before.ctime_nsec())
+            != (after.len(), after.ctime(), after.ctime_nsec())
     {
-        return Err(format!("{} changed while reading", path.display()));
+        if read == FileRead::Pid {
+            return Err(pid_publication_pending(path));
+        }
+        return Err(invalid_observation(format!(
+            "{} changed while reading",
+            path.display()
+        )));
     }
     Ok(bytes)
 }
@@ -1064,6 +1213,82 @@ fn sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_domain_resamples_a_disappearing_pid() {
+        let mut attempts = 0;
+        super::wait_for_daemon_domain(std::time::Duration::from_secs(1), || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn daemon_domain_waits_for_pidfile_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.pid");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut attempts = 0;
+        wait_for_daemon_domain(Duration::from_secs(1), || {
+            attempts += 1;
+            if attempts == 2 {
+                fs::write(&path, b"42")?;
+            } else if attempts == 3 {
+                fs::write(&path, b"42\n")?;
+            }
+            assert_eq!(read_daemon_pid(&path)?, "42");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn daemon_pidfile_rejects_untrusted_and_malformed_contents() {
+        use std::io::ErrorKind;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.pid");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_daemon_pid(&path).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for contents in [b"abc".as_slice(), b"0\n", b"42\n\n", b"999999999999\n"] {
+            fs::write(&path, contents).unwrap();
+            assert_eq!(
+                read_daemon_pid(&path).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        fs::hard_link(&path, directory.path().join("alias")).unwrap();
+        assert_eq!(
+            read_daemon_pid(&path).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn daemon_domain_does_not_retry_a_foreign_context() {
+        let mut attempts = 0;
+        let result = super::wait_for_daemon_domain(std::time::Duration::from_secs(1), || {
+            attempts += 1;
+            Err(super::invalid_observation("foreign domain"))
+        });
+        assert_eq!(result.unwrap_err(), "foreign domain");
+        assert_eq!(attempts, 1);
+    }
+
     #[test]
     fn apk_rollback_is_idempotent_and_requires_independent_readback() {
         use super::{rollback_apk_with, ApkRollbackState::*};
