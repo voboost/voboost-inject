@@ -94,6 +94,7 @@ fn open_installed_apk(path: &Path) -> Result<File, String> {
 
 #[cfg(target_os = "android")]
 fn open_installed_apk(path: &Path) -> Result<File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
     let relative = path
         .strip_prefix("/data/app")
         .map_err(|_| "APK is outside /data/app")?;
@@ -316,7 +317,7 @@ pub(super) fn require_exact_certificate(actual: &[u8], expected: &[u8]) -> Resul
 fn package_registered_globally() -> Result<bool, String> {
     let output = fixed_process::output(
         "/system/bin/pm",
-        &["list", "packages", PACKAGE],
+        &["list", "packages", "-u", "--user", "0", PACKAGE],
         Duration::from_secs(10),
         4096,
     );
@@ -340,7 +341,8 @@ fn package_registered_globally() -> Result<bool, String> {
 
 /// Prove whether the product package is registered globally.
 ///
-/// `pm list packages <FILTER>` matches package names by substring, so the
+/// The `-u` inventory includes packages still registered but uninstalled
+/// for user 0. It matches package names by substring, so the
 /// product's own translation packages are reported next to the product
 /// record. Only an exact product record proves registration; a duplicate or a
 /// record that is not a canonical package name still fails closed.
@@ -383,6 +385,13 @@ pub(super) fn package_uninstall_args(version_code: u64) -> [String; 4] {
         version_code.to_string(),
         PACKAGE.to_string(),
     ]
+}
+
+pub(super) fn verify_uninstalled_package() -> Result<(), String> {
+    if package_registered_globally()? {
+        return Err("Voboost package remains after the Android verification boot".into());
+    }
+    Ok(())
 }
 
 pub(super) fn uninstall_package(expected: &[u8]) -> Result<(), String> {

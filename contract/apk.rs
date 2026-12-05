@@ -4,7 +4,7 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
@@ -164,12 +164,14 @@ mod tests {
                 .to_string()
                 .contains("deadline")
         );
-        assert!(signer_sha256_v2_v3_until(
-            file.as_file(),
-            stamp,
-            Instant::now() + Duration::from_secs(1)
-        )
-        .is_ok());
+        assert!(
+            signer_sha256_v2_v3_until(
+                file.as_file(),
+                stamp,
+                Instant::now() + Duration::from_secs(1)
+            )
+            .is_ok()
+        );
     }
 
     fn lp(value: &[u8]) -> Vec<u8> {
@@ -335,12 +337,14 @@ mod tests {
             .unwrap(),
             expected
         );
-        assert!(signing_digest(&signing_block_with_v2_extension(
-            certificate,
-            V2_ID,
-            Some(b"unexpected")
-        ))
-        .is_err());
+        assert!(
+            signing_digest(&signing_block_with_v2_extension(
+                certificate,
+                V2_ID,
+                Some(b"unexpected")
+            ))
+            .is_err()
+        );
     }
 
     #[test]

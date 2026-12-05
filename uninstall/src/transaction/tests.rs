@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn post_reboot_resource_checks_wait_for_android_services() {
+    assert!(!resource_checks_can_start(true, || Ok(false)).unwrap());
+    assert!(resource_checks_can_start(true, || Ok(true)).unwrap());
+    assert!(resource_checks_can_start(false, || panic!("same-boot cleanup must request reboot"))
+        .unwrap());
+    assert!(resource_checks_can_start(true, || Err("getprop failed".into())).is_err());
+}
+
+#[test]
 fn state_directory_accepts_only_current_and_legacy_product_contexts() {
     assert!(directory_context_matches(
         AGENT_STATE_CONTEXT,
@@ -1096,6 +1105,98 @@ fn terminal_tree_walk_is_descriptor_relative_nofollow_and_idempotent_after_each_
 }
 
 #[test]
+fn terminal_preparation_retires_cluster_install_and_preserves_uninstall_transaction() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (directories, state) = terminal_recovery_fixture(directory.path());
+    let recovery = directory.path().join("recovery");
+    let handoff = recovery.join("cluster-install");
+    fs::create_dir(&handoff).unwrap();
+    fs::set_permissions(&handoff, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(handoff.join("install-transaction")).unwrap();
+    fs::write(handoff.join("install-transaction/complete.json"), b"receipt").unwrap();
+    let journal = recovery.join(&state.transaction_id).join("uninstall-journal.json");
+
+    prepare_uninstall_successor_root(&state, &directories).unwrap();
+    assert!(!handoff.exists());
+    assert_eq!(fs::read(&journal).unwrap(), b"uninstall journal");
+    prepare_uninstall_successor_root(&state, &directories).unwrap();
+    assert_eq!(fs::read(journal).unwrap(), b"uninstall journal");
+}
+
+#[test]
+fn terminal_preparation_preserves_unrecognized_or_pending_recovery() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (directories, state) = terminal_recovery_fixture(directory.path());
+    let recovery = directory.path().join("recovery");
+    let handoff = recovery.join("cluster-install");
+    fs::create_dir(&handoff).unwrap();
+    fs::set_permissions(&handoff, fs::Permissions::from_mode(0o700)).unwrap();
+    let foreign = recovery.join("foreign-transaction");
+    fs::create_dir(&foreign).unwrap();
+    assert!(prepare_uninstall_successor_root(&state, &directories).is_err());
+    assert!(handoff.is_dir());
+    fs::remove_dir(foreign).unwrap();
+
+    let pending = recovery.join(&state.transaction_id).join("cluster");
+    fs::create_dir(&pending).unwrap();
+    assert!(prepare_uninstall_successor_root(&state, &directories).is_err());
+    assert!(handoff.is_dir());
+    assert!(pending.is_dir());
+    fs::remove_dir(pending).unwrap();
+
+    let target = directory.path().join("separate-directory");
+    fs::rename(&handoff, &target).unwrap();
+    fs::write(target.join("keep"), b"outside the handoff").unwrap();
+    std::os::unix::fs::symlink(&target, &handoff).unwrap();
+    assert!(prepare_uninstall_successor_root(&state, &directories).is_err());
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"outside the handoff");
+    assert!(fs::symlink_metadata(handoff).unwrap().is_symlink());
+}
+
+fn terminal_recovery_fixture(path: &Path) -> (RetainedUninstallDirectories, RecoveryState) {
+    let root = open_directory_nofollow(path, "test root").unwrap();
+    let metadata = root.metadata().unwrap();
+    let transaction_id = "ad".repeat(32);
+    let recovery = path.join("recovery");
+    let transaction = recovery.join(&transaction_id);
+    fs::create_dir_all(&transaction).unwrap();
+    for dir in [&recovery, &transaction] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(transaction.join("uninstall-journal.json"), b"uninstall journal").unwrap();
+    for name in ["operation.json", "operation.lock", "voboost-uninstall"] {
+        fs::write(path.join(name), b"retained").unwrap();
+    }
+    let directories = RetainedUninstallDirectories {
+        data_parent: root.try_clone().unwrap(),
+        init_parent: root.try_clone().unwrap(),
+        init_hook: None,
+        init_hook_stamp: FileStamp::from(&metadata),
+        root,
+    };
+    let state = RecoveryState {
+        schema_version: 2,
+        transaction_id,
+        phase: TerminalCleanupPhase::UninstallWatchdogCommitted,
+        terminal_boot_id: None,
+        terminal_reboot_reason: None,
+        terminal_reboot_predicate_sha256: None,
+        terminal_reboot_boot_id: None,
+        recovery_sha256: String::new(),
+        zone_dev: metadata.dev(),
+        zone_ino: metadata.ino(),
+        policy_size: 0,
+        policy_sha256: String::new(),
+        policy_uid: 0,
+        policy_gid: 0,
+        policy_mode: String::new(),
+        policy_context: String::new(),
+        policy_sidecars: Vec::new(),
+    };
+    (directories, state)
+}
+
+#[test]
 fn init_successor_restarts_after_every_last_unlink_cut_and_converges_to_zero() {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum SuccessorCut {
@@ -1961,6 +2062,7 @@ struct ScriptedUninstallActions {
     continuation: Option<crate::i18n_resource_files::OperationContinuation>,
     pending_requests: Vec<bool>,
     fail_resume_preflight: bool,
+    cluster_pending: bool,
     fail: Option<Phase>,
     executed: Vec<Phase>,
     persisted: Vec<Phase>,
@@ -1986,6 +2088,9 @@ impl UninstallActions for ScriptedUninstallActions {
     fn resource_boot_pending(&mut self, request: bool) -> Result<(), String> {
         self.pending_requests.push(request);
         Ok(())
+    }
+    fn cluster_complete(&mut self) -> Result<bool, String> {
+        Ok(!self.cluster_pending)
     }
     fn verify_owner(&mut self) -> Result<(), String> {
         self.owner_checks += 1;
@@ -2203,6 +2308,35 @@ fn resource_pause_retains_runtime_and_never_publishes_terminal() {
     }
 }
 #[test]
+fn android_removal_waits_with_runtime_intact_and_finishes_after_cluster_receipt() {
+    let mut actions = ScriptedUninstallActions {
+        cluster_pending: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        drive_uninstall_phases(Phase::UninstallPrepare, &mut actions).unwrap(),
+        PhaseProgress::ClusterPending
+    );
+    assert_eq!(actions.persisted.last(), Some(&Phase::UninstallAppRemove));
+    assert!(actions.pending_requests.is_empty());
+    assert!(!actions.executed.contains(&Phase::UninstallRuntimeRemove));
+
+    let mut resumed = ScriptedUninstallActions::default();
+    assert_eq!(
+        drive_uninstall_phases(Phase::UninstallAppRemove, &mut resumed).unwrap(),
+        PhaseProgress::Terminal
+    );
+    assert_eq!(
+        resumed.executed,
+        [
+            Phase::UninstallRuntimeRemove,
+            Phase::UninstallTerminalCleanup
+        ]
+    );
+    assert!(resumed.pending_requests.is_empty());
+}
+
+#[test]
 fn resource_fresh_boot_continues_without_repeating_appremove() {
     let mut actions = ScriptedUninstallActions::default();
     assert_eq!(
@@ -2226,6 +2360,40 @@ fn absent_resume_service_aborts_before_resource_or_app_removal() {
     assert!(!actions.executed.contains(&Phase::UninstallAppRemove));
     assert!(!actions.executed.contains(&Phase::UninstallRuntimeRemove));
     assert!(actions.pending_requests.is_empty());
+}
+
+#[test]
+fn uninstall_uses_recorded_recovery_with_other_jobs_present() {
+    let root = tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let id = "ad".repeat(32);
+    let recovery = root.path().join("recovery");
+    let transaction = recovery.join(&id);
+    fs::create_dir_all(&transaction).unwrap();
+    for directory in [&recovery, &transaction] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let journal = transaction.join("uninstall-journal.json");
+    fs::write(&journal, b"AppRemove\n").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let cluster = recovery.join(voboost_contract::domain_core::qnx_pairing::INSTALL_RECOVERY_DIRECTORY);
+    fs::create_dir(&cluster).unwrap();
+    assert!(discover_uninstall_transaction_id(root.path()).is_err());
+
+    let requested = OperationDescriptor::new(
+        Operation::Uninstall,
+        id.clone(),
+        format!("recovery/{id}/uninstall-journal.json"),
+        "11111111-1111-4111-8111-111111111111".into(),
+    ).unwrap();
+    drop(OperationLease::acquire_in(root.path(), requested).unwrap());
+    assert_eq!(discover_uninstall_transaction_id(root.path()).unwrap(), id);
+    assert!(cluster.exists());
+
+    let moved = recovery.join("moved");
+    fs::rename(&transaction, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &transaction).unwrap();
+    assert!(discover_uninstall_transaction_id(root.path()).is_err());
 }
 
 #[test]
@@ -2256,6 +2424,11 @@ fn resource_reboot_counter_survives_real_projection_and_wal_recovery() {
         uninstall_status_sequence(Phase::UninstallAppRemove, "reboot-required").unwrap();
     current.journal_sha256 = sha256_hex(b"AppRemove\n");
     let lease = OperationLease::acquire_in(root.path(), current.clone()).unwrap();
+    let mut during_boot = current.clone();
+    during_boot.boot_id = "22222222-2222-4222-8222-222222222222".into();
+    publish_resource_reboot(&lease, during_boot.clone(), false).unwrap();
+    assert_eq!(lease.read_live_projection().unwrap(), Some(current.clone()));
+    assert!(publish_resource_reboot(&lease, during_boot, true).is_err());
     fs::write(&journal, b"RuntimeRemove\n").unwrap();
     let mut next = current.clone();
     next.phase = Phase::UninstallRuntimeRemove.name();
@@ -2420,4 +2593,24 @@ fn runtime_cleanup_preserves_recovery_before_attempting_all_independent_members(
             }
         }
     }
+}
+
+
+#[test]
+fn android_removal_cannot_finalize_on_its_cleanup_boot() {
+    let before = "01234567-89ab-cdef-0123-456789abcdef";
+    let after = "abcdef01-89ab-cdef-0123-456789abcdef";
+    assert!(!android_removal_crossed_boot(Some(before), before).unwrap());
+    assert!(android_removal_crossed_boot(Some(before), after).unwrap());
+    assert!(android_removal_crossed_boot(None, after).is_err());
+}
+
+#[test]
+fn terminal_roles_ignore_shutdown_without_a_committed_handoff() {
+    use TerminalCleanupPhase::*;
+    assert!(!terminal_role_armed(UninstallActive, false));
+    assert!(!terminal_role_armed(UninstallActive, true));
+    assert!(terminal_role_armed(UninstallWatchdogArmed, false));
+    assert!(!terminal_role_armed(UninstallWatchdogArmed, true));
+    assert!(terminal_role_armed(UninstallWatchdogCommitted, true));
 }

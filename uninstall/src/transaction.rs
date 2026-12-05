@@ -54,13 +54,7 @@ struct DirectoryStream(*mut libc::DIR);
 /// logcat. Best-effort by design: diagnostics must never alter the outcome of
 /// the transaction, so all errors are swallowed.
 ///
-/// Ownership guard, identical to write_failure_mirror below: the very same
-/// binary also runs in its watchdog / bound-boot-id / remount-recovery roles
-/// while an INSTALL transaction owns the recovery directory (install writes
-/// no uninstall members there, so discover_uninstall_transaction_id still
-/// hands its id to UNINSTALL_PATHS). Writing then would violate the install
-/// cleanup contract ("foreign install recovery member"), so the diagnostic
-/// only ever lands in a directory that carries uninstall WAL members.
+/// Like write_failure_mirror, this only writes beside an uninstall WAL.
 pub(crate) fn diag(text: &str) {
     use voboost_shared::diagnostic_log::{self, Level, Service};
     let level = if text.starts_with("fail ") || text.starts_with("phase failed ") {
@@ -346,29 +340,24 @@ fn remount_journal_temp_path() -> &'static str {
     &uninstall_paths().remount_journal_temp
 }
 
-fn discover_uninstall_transaction_id() -> Result<String, String> {
-    let entries = fs::read_dir(RECOVERY_ROOT)
-        .map_err(|error| format!("read uninstall recovery root: {error}"))?;
-    let mut found: Option<String> = None;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("read uninstall recovery entry: {error}"))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| "uninstall recovery name is not UTF-8".to_string())?;
-        if !canonical_lower_hex(&name, 32) {
-            return Err(format!("foreign uninstall recovery entry {name}"));
-        }
-        let metadata = fs::symlink_metadata(entry.path())
-            .map_err(|error| format!("lstat uninstall recovery {name}: {error}"))?;
-        if !metadata.file_type().is_dir() || metadata.uid() != 0 || metadata.gid() != 0 {
-            return Err(format!("unsafe uninstall recovery directory {name}"));
-        }
-        if found.replace(name).is_some() {
-            return Err("multiple uninstall recovery transactions are present".to_string());
-        }
-    }
-    found.ok_or_else(|| "uninstall recovery transaction is absent".to_string())
+fn discover_uninstall_transaction_id(root: &Path) -> Result<String, String> {
+    use voboost_shared::secure_fs::Directory;
+
+    // Read only the canonical pointer here. The phase executor checks and
+    // reconciles the exact WAL under the existing uninstall operation lease.
+    let operation = operation_contract::read_document_in(root)?
+        .filter(|value| value.operation == Operation::Uninstall)
+        .ok_or("uninstall recovery transaction is absent")?;
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let retained = Directory::open(root)
+        .and_then(|root| root.open_child("recovery"))
+        .map_err(|error| format!("open uninstall recovery root: {error}"))?;
+    retained
+        .validate_owner_mode(uid, gid, 0o700)
+        .and_then(|()| retained.open_child(&operation.transaction_id))
+        .and_then(|transaction| transaction.validate_owner_mode(uid, gid, 0o700))
+        .map_err(|error| format!("open the recorded uninstall recovery directory: {error}"))?;
+    Ok(operation.transaction_id)
 }
 
 #[cfg(test)]
@@ -847,6 +836,15 @@ fn terminal_service_phase(active: Option<&OperationDescriptor>) -> bool {
     })
 }
 
+fn terminal_role_armed(phase: TerminalCleanupPhase, successor: bool) -> bool {
+    match phase {
+        TerminalCleanupPhase::UninstallActive => false,
+        TerminalCleanupPhase::UninstallWatchdogArmed => !successor,
+        TerminalCleanupPhase::UninstallWatchdogCommitted
+        | TerminalCleanupPhase::UninstallSuccessorStarted => true,
+    }
+}
+
 fn marker_content_is_prepared(content: &[u8]) -> bool {
     content == MARKER_BYTES
 }
@@ -1294,6 +1292,8 @@ impl Phase {
 struct PhaseState {
     schema_version: u32,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_removal_boot_id: Option<String>,
 }
 
 fn uninstall_metadata_context(context: Option<&str>) -> bool {
@@ -1302,7 +1302,7 @@ fn uninstall_metadata_context(context: Option<&str>) -> bool {
     matches!(context, Some(DATA_CONTEXT | RECOVERY_TREE_CONTEXT))
 }
 
-fn load_phase() -> Result<Phase, String> {
+fn load_phase_state() -> Result<PhaseState, String> {
     if !path_entry_exists(Path::new(uninstall_phase_path()))? {
         return Err("uninstall operation journal is absent".to_string());
     }
@@ -1317,7 +1317,54 @@ fn load_phase() -> Result<Phase, String> {
     if state.schema_version != 1 {
         return Err("unsupported uninstall-state schema".to_string());
     }
-    Ok(state.phase)
+    if state.app_removal_boot_id.as_deref().is_some_and(|boot| {
+        state.phase != Phase::UninstallAppRemove || !canonical_boot_id_text(boot)
+    }) {
+        return Err("invalid Android removal reboot evidence".into());
+    }
+    Ok(state)
+}
+
+fn load_phase() -> Result<Phase, String> {
+    Ok(load_phase_state()?.phase)
+}
+
+fn android_removal_crossed_boot(before: Option<&str>, current: &str) -> Result<bool, String> {
+    before
+        .filter(|boot| canonical_boot_id_text(boot))
+        .map(|boot| boot != current)
+        .ok_or_else(|| "Android removal boot identity missing".into())
+}
+
+fn resource_checks_can_start(
+    crossed_boot: bool,
+    boot_completed: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if crossed_boot {
+        boot_completed()
+    } else {
+        Ok(true)
+    }
+}
+
+fn android_boot_completed() -> Result<bool, String> {
+    let result = fixed_process::output(
+        "/system/bin/getprop",
+        &["sys.boot_completed"],
+        std::time::Duration::from_secs(2),
+        128,
+    )?;
+    if !result.status.success() || !result.stderr.is_empty() {
+        return Err(format!(
+            "getprop sys.boot_completed failed: {}",
+            result.status
+        ));
+    }
+    match result.stdout.as_slice() {
+        b"1\n" => Ok(true),
+        b"0\n" | b"\n" => Ok(false),
+        _ => Err("invalid sys.boot_completed value".into()),
+    }
 }
 
 fn uninstall_descriptor(
@@ -1426,6 +1473,25 @@ fn publish_uninstall_status(
     lease.publish(&uninstall_descriptor(phase, outcome, reboot_count, error)?)
 }
 
+fn publish_resource_reboot(
+    lease: &OperationLease,
+    mut next: OperationDescriptor,
+    request: bool,
+) -> Result<(), String> {
+    if !request {
+        if let Some(current) = lease.read_live_projection()? {
+            // Preserve the originating boot ID for the already published
+            // request while the new Android boot reaches PackageManager.
+            let current_boot = std::mem::replace(&mut next.boot_id, current.boot_id.clone());
+            if next == current {
+                return lease.verify_owner();
+            }
+            next.boot_id = current_boot;
+        }
+    }
+    lease.publish(&next)
+}
+
 fn fsync_parent(path: &Path) -> Result<(), String> {
     let parent = path
         .parent()
@@ -1446,6 +1512,11 @@ fn persist_phase(phase: Phase) -> Result<(), String> {
     let body = serde_json::to_vec(&PhaseState {
         schema_version: 1,
         phase,
+        app_removal_boot_id: if phase == Phase::UninstallAppRemove {
+            Some(canonical_boot_id()?)
+        } else {
+            None
+        },
     })
     .map_err(|error| format!("serialize phase: {error}"))?;
     if body.len() as u64 > MAX_STATE_BYTES {
@@ -2186,6 +2257,7 @@ fn canonical_boot_id_text(value: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhaseProgress {
     ResourceBootPending,
+    ClusterPending,
     Terminal,
 }
 
@@ -2201,6 +2273,7 @@ trait UninstallActions {
     fn resource_boot_pending(&mut self, _request: bool) -> Result<(), String> {
         Ok(())
     }
+    fn cluster_complete(&mut self) -> Result<bool, String>;
     fn verify_owner(&mut self) -> Result<(), String>;
     fn execute(&mut self, phase: Phase) -> Result<(), String>;
     fn persist(&mut self, phase: Phase) -> Result<(), String>;
@@ -2216,34 +2289,48 @@ struct DeviceUninstallActions<'a> {
 
 impl UninstallActions for DeviceUninstallActions<'_> {
     fn before_app_remove(&mut self) -> Result<(), String> {
-        crate::cluster_recovery::preserve_if_pending(
-            Path::new(ZONE),
-            &uninstall_paths().transaction_id,
-        )?;
         crate::i18n_resource_files::require_operation_resume_service(&RELEASE_CATALOG_PUBLIC_KEY)
             .map_err(|error| format!("resource resume preflight: {error}"))
     }
     fn resource_continuation(
         &mut self,
     ) -> Result<crate::i18n_resource_files::OperationContinuation, String> {
-        crate::i18n_resource_files::prepare_operation_before_runtime_remove(
+        use crate::i18n_resource_files::OperationContinuation;
+        let journal = load_phase_state()?;
+        let crossed_boot = android_removal_crossed_boot(
+            journal.app_removal_boot_id.as_deref(),
+            &canonical_boot_id()?,
+        )?;
+        if !resource_checks_can_start(crossed_boot, android_boot_completed)? {
+            return Ok(OperationContinuation::AwaitBoot);
+        }
+        let resources = crate::i18n_resource_files::prepare_operation_before_runtime_remove(
             &RELEASE_CATALOG_PUBLIC_KEY,
             self.lease,
         )
-        .map_err(|error| format!("resource intermediate boot: {error}"))
+        .map_err(|error| format!("resource intermediate boot: {error}"))?;
+        if resources != OperationContinuation::Continue {
+            return Ok(resources);
+        }
+        if !crossed_boot {
+            return Ok(OperationContinuation::RequestReboot);
+        }
+        if std::fs::read("/sys/fs/selinux/enforce").ok().as_deref() != Some(b"1") {
+            return Err("Android removal requires an Enforcing verification boot".into());
+        }
+        package::verify_uninstalled_package()?;
+        Ok(OperationContinuation::Continue)
     }
     fn resource_boot_pending(&mut self, request: bool) -> Result<(), String> {
-        publish_uninstall_status(
-            self.lease,
-            Phase::UninstallAppRemove,
-            "reboot-required",
-            1,
-            None,
-        )?;
+        let next = uninstall_descriptor(Phase::UninstallAppRemove, "reboot-required", 1, None)?;
+        publish_resource_reboot(self.lease, next, request)?;
         if request {
             fixed_process::request_reboot()?;
         }
         Ok(())
+    }
+    fn cluster_complete(&mut self) -> Result<bool, String> {
+        voboost_shared::cluster_mailbox::verified_uninstall_absence(Path::new(ZONE))
     }
     fn verify_owner(&mut self) -> Result<(), String> {
         self.lease.verify_owner()
@@ -2279,6 +2366,9 @@ impl UninstallActions for DeviceUninstallActions<'_> {
                 || remove_owned_file(SELINUX_PATH, None, self.inventory),
             ),
             Phase::UninstallTerminalCleanup => {
+                // Init may have restarted the frozen runtime during the Android
+                // verification boot. QNX absence is already authenticated.
+                stop_daemon()?;
                 publish_recovery_bundle(self.self_bytes, self.recovery)?;
                 publish_recovery_hook(self.inventory)
             }
@@ -2361,6 +2451,11 @@ fn drive_uninstall_phases(
                         .resource_boot_pending(pending == OperationContinuation::RequestReboot)?;
                     return Ok(PhaseProgress::ResourceBootPending);
                 }
+            }
+            // Removing runtime files would prevent another Android boot from
+            // starting the frozen owner before QNX sends its final receipt.
+            if !actions.cluster_complete()? {
+                return Ok(PhaseProgress::ClusterPending);
             }
         }
         let executed = actions.execute(next);
@@ -2469,7 +2564,10 @@ fn run_phase_machine(self_bytes: &[u8], expected_apk_certificate: &[u8]) -> Resu
             lease: &lease,
         },
     )?;
-    if progress == PhaseProgress::ResourceBootPending {
+    if matches!(
+        progress,
+        PhaseProgress::ResourceBootPending | PhaseProgress::ClusterPending
+    ) {
         return Ok(());
     }
     if progress != PhaseProgress::Terminal {

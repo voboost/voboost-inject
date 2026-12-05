@@ -4,6 +4,7 @@ use std::path::Path;
 use voboost_shared::secure_fs::Directory;
 
 const ROOT_FILES: &[&str] = &["voboost.json", "voboost.json.sig", "voboost-cluster-daemon"];
+#[cfg(test)]
 const CLUSTER_FILES: &[&str] = &[
     "provision.json",
     "device-signing.seed",
@@ -17,6 +18,7 @@ const CLUSTER_FILES: &[&str] = &[
     "uninstall-delivery-owner.json",
 ];
 
+#[cfg(test)]
 fn copy_member(
     source: &Directory,
     target: &Directory,
@@ -46,7 +48,8 @@ fn copy_member(
         .map_err(|error| format!("retain recovery member {name}: {error}"))
 }
 
-pub(crate) fn preserve_if_pending(root: &Path, transaction: &str) -> Result<bool, String> {
+#[cfg(test)]
+fn preserve_if_pending(root: &Path, transaction: &str) -> Result<bool, String> {
     if pending(root, transaction)? {
         return Ok(true);
     }
@@ -154,7 +157,8 @@ pub(crate) fn pending(root: &Path, transaction: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-pub(crate) fn preserve(root: &Path, transaction: &str) -> Result<bool, String> {
+#[cfg(test)]
+fn preserve(root: &Path, transaction: &str) -> Result<bool, String> {
     if pending(root, transaction)? {
         return Ok(true);
     }
@@ -188,7 +192,7 @@ pub(crate) fn preserve(root: &Path, transaction: &str) -> Result<bool, String> {
         .map_err(|error| error.to_string())?;
     let cluster_target = target
         .open_or_create_private_child("cluster")
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("create private Cluster uninstall snapshot: {error}"))?;
     let mut errors = Vec::new();
     for name in ROOT_FILES {
         if let Err(error) = copy_member(&source, &target, name, 16 * 1024 * 1024, true) {

@@ -104,10 +104,20 @@ pub(crate) fn run() {
             return;
         }
     }
-    let transaction_id = discover_uninstall_transaction_id()
+    let transaction_id = discover_uninstall_transaction_id(Path::new(ZONE))
         .unwrap_or_else(|error| fail("uninstall.paths", 2, error));
     initialize_uninstall_paths(&transaction_id)
         .unwrap_or_else(|error| fail("uninstall.paths", 2, error));
+    if watchdog || successor {
+        // Init starts shutdown-critical services on every shutdown. An
+        // Android reboot that retains pending QNX recovery is not a terminal
+        // handoff, even if operation.json is already at absence verification.
+        let state = load_recovery_state()
+            .unwrap_or_else(|error| fail("uninstall.terminal-admission", 2, error));
+        if !terminal_role_armed(state.phase, successor) {
+            return;
+        }
+    }
     if watchdog {
         run_init_owned_uninstall_watchdog(self_bytes)
             .unwrap_or_else(|error| fail("uninstall.watchdog", 10, error));
