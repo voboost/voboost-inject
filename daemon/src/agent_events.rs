@@ -745,7 +745,6 @@ fn route_events_at_with_routes(
     let _guard = match mutation_lock_at(lock_root) {
         Ok(guard) => guard,
         Err(error) => {
-            crate::emulator_diagnostic::observe_startup_rejection(ctx, request_id, event_type, key);
             let diagnostic = deferred_requests()
                 .lock()
                 .map(|mut cache| {

@@ -141,6 +141,13 @@ pub(crate) fn route_with(
         if !field.valid() || (!read && !field.accepts(&value)) {
             return None;
         }
+        if settings
+            && !read
+            && matches!(field, Field::Startup)
+            && crate::emulator_diagnostic::reject_startup_mutation(context, request_id)
+        {
+            return None;
+        }
         let input = Input {
             boot_id: boot.into(),
             endpoint_epoch: context.endpoint_epoch,

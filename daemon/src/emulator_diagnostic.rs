@@ -464,28 +464,23 @@ pub(crate) fn drop_state_reply(
     true
 }
 
-pub(crate) fn observe_startup_rejection(
-    ctx: &EndpointContext,
-    request: u64,
-    kind: &str,
-    key: &str,
-) {
+pub(crate) fn reject_startup_mutation(ctx: &EndpointContext, request: u64) -> bool {
     let Some(window) = active_window() else {
-        return;
+        return false;
     };
-    if window.kind == Kind::StartupMutationLock
-        && window.matches_endpoint(ctx)
-        && ctx.settings_allowed()
-        && kind == "radio"
-        && key == "voboost-startup"
+    if window.kind != Kind::StartupMutationLock
+        || !window.matches_endpoint(ctx)
+        || !ctx.settings_allowed()
     {
-        effect(
-            &window,
-            "startup-mutation-rejected",
-            "settings",
-            &request.to_string(),
-        );
+        return false;
     }
+    effect(
+        &window,
+        "startup-mutation-rejected",
+        "settings",
+        &request.to_string(),
+    );
+    true
 }
 
 static UNINSTALL_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -922,6 +917,40 @@ mod tests {
             resident_agents: window.kind.agents().iter().map(|v| (*v).into()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn startup_fault_declines_the_typed_save_before_the_owner_exchange() {
+        let window = window(Kind::StartupMutationLock, 42);
+        let mut endpoint = context(&window);
+        endpoint.endpoint_epoch = 1;
+        endpoint.agents.insert("settings".into());
+        assert!(endpoint.settings_allowed());
+        let route = |line, context: &EndpointContext| {
+            let mut reached_owner = false;
+            let result = crate::agent_events::route_user_desired_for_fixture(
+                line,
+                context,
+                Some(71),
+                &window.boot_id,
+                |_| {
+                    reached_owner = true;
+                    Err(io::Error::other("fixture has no owner"))
+                },
+                |_, _| panic!("uncommitted desired request produced a receipt"),
+            );
+            assert_eq!(result, Some(None));
+            reached_owner
+        };
+        with_test_window("startup-mutation-lock", endpoint.pid, || {
+            assert!(!route("71|settings|radio|voboost-startup:hidden", &endpoint));
+            assert!(route("72|settings|checkbox|launcher:false", &endpoint));
+            assert!(route("73|settings|desired-read|field:{\"kind\":\"startup\"}", &endpoint));
+            let mut unrelated = endpoint.clone();
+            unrelated.target_starttime = endpoint.target_starttime.map(|start| start + 1);
+            assert!(route("74|settings|radio|voboost-startup:hidden", &unrelated));
+        });
+        assert!(route("75|settings|radio|voboost-startup:hidden", &endpoint));
     }
 
     #[test]
