@@ -88,7 +88,8 @@ std::array<Record, 4> records;
 StatusUplink status;
 size_t head = 0;
 size_t count = 0;
-int endpoint = -1;
+// Store fd + 1 so zero-initialized storage is unbound and fd 0 is valid.
+unsigned int endpoint = 0;
 uint32_t epoch = 0;
 
 public:
@@ -102,13 +103,14 @@ void reset() {
     }
     status.reset();
     head = count = 0;
-    endpoint = -1;
+    endpoint = 0;
 }
 
 void bind(int fd, uint32_t generation) {
-    if (endpoint != fd || epoch != generation) {
+    const unsigned int bound_endpoint = fd < 0 ? 0 : static_cast<unsigned int>(fd) + 1;
+    if (endpoint != bound_endpoint || epoch != generation) {
         reset();
-        endpoint = fd;
+        endpoint = bound_endpoint;
         epoch = generation;
     }
 }
@@ -122,7 +124,7 @@ bool partial() const {
 }
 
 bool enqueue(long long request, const char *source, const char *type, const char *payload) {
-    if (endpoint < 0 || count == records.size() || !source || !type || !payload) {
+    if (endpoint == 0 || count == records.size() || !source || !type || !payload) {
         return false;
     }
     // Bound every scan and reject rather than truncate.
@@ -157,7 +159,7 @@ bool enqueue(long long request, const char *source, const char *type, const char
 // Admission into a bounded retry slot is not a daemon acknowledgement.
 template <typename Writer>
 ssize_t write_status(const void *bytes, size_t size, Writer write) {
-    if (endpoint < 0 || !status.submit(bytes, size)) {
+    if (endpoint == 0 || !status.submit(bytes, size)) {
         errno = EINVAL;
         return -1;
     }

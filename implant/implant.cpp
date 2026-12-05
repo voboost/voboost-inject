@@ -698,7 +698,7 @@ static const char *LOGS_NATIVE_CLASS   = "ru/voboost/agents/logs/LogsNativeTrans
  * A negative write-end means agent logging is disabled. */
 static int g_agent_log_fd = -1;
 static LogTransport g_log_transport;
-static EventUplink g_event_uplink;
+static constinit EventUplink g_event_uplink;
 /* Early ERROR records survive failed bootstrap attempts until an owned pipe
  * exists. Access is serialized by g_pipe_mutex; no target stdout/file fallback. */
 struct EarlyNativeLog { char bytes[4096]; size_t size; long long timestamp; };

@@ -2,6 +2,7 @@
 #include "pipe_record_format.h"
 #include "hook_stage_record.h"
 #include "sigpipe_safe_write.h"
+#include <algorithm>
 #include <cassert>
 #include <fcntl.h>
 #include <string>
@@ -29,6 +30,46 @@ struct Pipe {
         return result;
     }
 };
+
+static void initial_uplink_storage_is_zero_filled() {
+    static constinit EventUplink queue;
+    const auto *bytes = reinterpret_cast<const unsigned char *>(&queue);
+    assert(std::all_of(bytes, bytes + sizeof(queue), [](unsigned char byte) { return byte == 0; }));
+}
+
+static void descriptor_zero_preserves_queues_until_epoch_change_or_disconnect() {
+    EventUplink queue;
+    const std::string status = "S|2|canbus|snapshot|ready\n";
+    const auto blocked = [](const void *, size_t) -> ssize_t {
+        errno = EAGAIN;
+        return -1;
+    };
+    assert(!queue.enqueue(1, "source", "type", "unbound"));
+    assert(queue.write_status(status.data(), status.size(), blocked) == -1);
+    queue.bind(0, 0);
+    assert(queue.enqueue(1, "source", "type", "old"));
+    assert(queue.write_status(status.data(), status.size(), blocked)
+           == static_cast<ssize_t>(status.size()));
+    queue.bind(0, 0);
+    assert(queue.pending());
+    queue.bind(0, 1);
+    assert(!queue.pending());
+    assert(queue.enqueue(3, "source", "type", "closed"));
+    assert(!queue.flush([](const void *, size_t) -> ssize_t {
+        errno = EPIPE;
+        return -1;
+    }));
+    assert(!queue.pending());
+    assert(!queue.enqueue(4, "source", "type", "disconnected"));
+    queue.bind(0, 1);
+    assert(queue.enqueue(5, "source", "type", "reconnected"));
+    std::string observed;
+    assert(queue.flush([&](const char *bytes, size_t size) {
+        observed.append(bytes, size);
+        return static_cast<ssize_t>(size);
+    }));
+    assert(!queue.pending() && observed == "E|5|source|type|reconnected\n");
+}
 
 static void final_ready_snapshot_survives_a_pending_event_without_future_publications() {
     Pipe pipe;
@@ -270,6 +311,8 @@ static void early_bootstrap_status_waits_for_the_current_partial_event() {
 }
 
 int main() {
+    initial_uplink_storage_is_zero_filled();
+    descriptor_zero_preserves_queues_until_epoch_change_or_disconnect();
     early_bootstrap_status_waits_for_the_current_partial_event();
     exact_64k_json_status_and_early_bootstrap_keep_the_whole_frame();
     status_formatter_rejects_truncation_without_changing_log_bounds();
