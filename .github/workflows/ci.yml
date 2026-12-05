@@ -26,6 +26,10 @@ jobs:
       GIT_CONFIG_VALUE_0: 'none'
       GIT_CONFIG_KEY_1: submodule.test/src/main/jni/external/lsprism.update
       GIT_CONFIG_VALUE_1: 'none'
+      # The committed package-lock.json resolves every tarball through a private registry host that
+      # the runner cannot reach. Let npm serve those exact locked URLs from the default public
+      # registry instead; versions and integrity hashes in the lockfile stay authoritative.
+      npm_config_replace_registry_host: always
     steps:
       - name: Checkout source with pinned submodules
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
