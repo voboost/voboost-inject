@@ -24,6 +24,12 @@ pub unsafe extern "C" fn vbc_native_main(
         if role == 5 {
             return crate::bootstrap::prepare_stage(executable()?, value);
         }
+        if role == 14 {
+            return crate::install::update::prepare(executable()?, value);
+        }
+        if role == 15 {
+            return crate::install::update::apply(executable()?, value);
+        }
         if role == 12 {
             return crate::bootstrap::observe_stock(executable()?, value);
         }
@@ -34,6 +40,9 @@ pub unsafe extern "C" fn vbc_native_main(
             let root = crate::fs::Dir::open("/var/voboost", crate::fs::uid()?)?;
             let _operation = crate::operation::Lock::existing(&root)?;
             return crate::install::prepare_remove(value);
+        }
+        if role == 13 {
+            return crate::install::recover_remove_preparation(value);
         }
         if role == 7 {
             return crate::install::finish_remove(value);

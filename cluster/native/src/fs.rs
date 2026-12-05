@@ -490,7 +490,7 @@ impl Dir {
         }
         Ok(())
     }
-    fn unlink_file(&self, name: &str) -> Result<()> {
+    pub(crate) fn unlink_file(&self, name: &str) -> Result<()> {
         let path = self.member(name)?;
         self.guard()?;
         let s = self.entry(name)?.ok_or("temporary member absent")?;
@@ -550,7 +550,6 @@ impl Dir {
     pub fn exists(&self, name: &str) -> Result<bool> {
         Ok(self.entry(name)?.is_some())
     }
-    #[cfg(target_os = "nto")]
     pub(crate) fn observe_names(&self) -> Result<Vec<String>> {
         self.guard()?;
         let before = stat(self.fd.0)?;
@@ -811,14 +810,43 @@ pub fn prepare_boot_identity(path: &str, pair_id: &str, expected_owner: u32) -> 
     prepare_ram_identity(&boot_identity_name(path, pair_id)?, expected_owner)
 }
 
+const SUPERVISOR_BOOT_IDENTITY: &str = "/voboost-supervisor-boot";
+
+pub(crate) fn remove_supervisor_boot_identity(owner: u32) -> Result<()> {
+    let name = c(SUPERVISOR_BOOT_IDENTITY)?;
+    let fd = Fd(unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) });
+    if fd.0 < 0 {
+        return if errno() == libc::ENOENT {
+            Ok(())
+        } else {
+            Err(error("read supervisor boot identity before cleanup"))
+        };
+    }
+    boot_identity_read_fd(fd.0, owner)?;
+    #[cfg(target_os = "nto")]
+    let removed = {
+        const PATH: &str = "/dev/shmem/voboost-supervisor-boot";
+        if !identity(&stat(fd.0)?, &lstat(PATH)?) {
+            return Err("supervisor boot identity changed before cleanup".into());
+        }
+        unsafe { libc::unlink(c(PATH)?.as_ptr()) }
+    };
+    #[cfg(not(target_os = "nto"))]
+    let removed = unsafe { libc::shm_unlink(name.as_ptr()) };
+    if removed != 0 && errno() != libc::ENOENT {
+        return Err(error("remove supervisor boot identity"));
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_supervisor_boot_identity(owner: u32) -> Result<String> {
-    let name = c("/voboost-supervisor-boot")?;
+    let name = c(SUPERVISOR_BOOT_IDENTITY)?;
     prepare_ram_identity(&name, owner)?;
     read_ram_identity(&name, owner)
 }
 
 pub(crate) fn read_supervisor_boot_identity(owner: u32) -> Result<String> {
-    read_ram_identity(&c("/voboost-supervisor-boot")?, owner)
+    read_ram_identity(&c(SUPERVISOR_BOOT_IDENTITY)?, owner)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

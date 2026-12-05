@@ -20,10 +20,16 @@ int main(int argc, const char *const *argv) {
         role = 4;
     }else if (same(argv[1], "prepare-stage")) {
         role = 5;
+    }else if (same(argv[1], "prepare-update")) {
+        role = 14;
+    }else if (same(argv[1], "apply-update")) {
+        role = 15;
     }else if (same(argv[1], "observe-stock")) {
         role = 12;
     }else if (same(argv[1], "prepare-remove")) {
         role = 6;
+    }else if (same(argv[1], "recover-remove")) {
+        role = 13;
     }else if (same(argv[1], "finish-remove")) {
         role = 7;
     }else if (same(argv[1], "finish-install")) {

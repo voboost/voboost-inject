@@ -4,8 +4,9 @@ use crate::{
     fs::{Dir, Fd},
     Result,
 };
-use alloc::{ffi::CString, format, string::String, vec, vec::Vec};
+use alloc::{ffi::CString, format, vec, vec::Vec};
 use serde::Serialize;
+use voboost_contract_core::qnx_install::QnxInstallStage as Stage;
 use voboost_contract_core::{ascii_json, catalog::BuildIdentity, digest, hash};
 
 #[path = "bootstrap_elf.rs"]
@@ -18,36 +19,8 @@ pub(crate) use bootstrap_elf::select_export;
 
 const STARTUP: &str = "/scripts/startup_cluster.sh";
 const GAUGE: &str = "/usr/bin/gauge";
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Stage {
-    schema_version: u32,
-    transaction_id: String,
-    root: String,
-    stage_directory: String,
-    source_directory: String,
-    provision_directory: String,
-    bootfile: String,
-    integration_file: String,
-    receipt_file: String,
-    prepare_report_file: String,
-    effective_uid: u32,
-    root_uid: u32,
-    root_mode: u32,
-    existing_bootfile: bool,
-    existing_installation: bool,
-    startup_file: String,
-    startup_bytes: u64,
-    original_sha256: String,
-    anchor: String,
-    startup_profile: String,
-    root_device_id: String,
-    expected_executable: String,
-    expected_executable_sha256: String,
-    expected_executable_bytes: u64,
-    expected_build_ids: Vec<BuildIdentity>,
-}
+const PREPARE_REPORT: &str = "prepare.json";
+const MAX_PREPARE_REPORT: usize = 16384;
 
 #[cfg(any(target_os = "nto", test))]
 const STARTUP_MARKERS: &[&[u8]] = &[b"/var/voboost/", b"voboost-cluster-startup.sh"];
@@ -96,13 +69,16 @@ fn directories(parent: &Dir, transaction_id: &str, startup: &[u8], gauge: &[u8])
         return Err("prepare-stage requires strict transaction hash".into());
     }
     let stage_name = format!("voboost-stage-{transaction_id}");
-    if parent.exists(&stage_name)? {
-        return Err("SetupRequired: transaction stage already exists".into());
-    }
     // Existing persistent roots are admitted only by the same exact protected
     // owner/mode/path guard as newly created roots. No chmod or takeover occurs.
     let root = parent.child("voboost")?;
     let stage = parent.child(&stage_name)?;
+    preparation_temporary(&stage)?;
+    for name in ["source", "provision"] {
+        if stage.exists(name)? && !stage.existing_child(name)?.observe_names()?.is_empty() {
+            return Err("QNX uncommitted preparation has an occupied transfer directory".into());
+        }
+    }
     let source = stage.child("source")?;
     let provision = stage.child("provision")?;
     let root_stat = crate::fs::stat(root.fd.0)?;
@@ -140,6 +116,38 @@ fn directories(parent: &Dir, transaction_id: &str, startup: &[u8], gauge: &[u8])
             build_id: crate::elf::build_id(gauge)?,
         }],
     })
+}
+
+fn preparation_temporary(stage: &Dir) -> Result<Option<alloc::string::String>> {
+    let mut temporary = None;
+    for name in stage.observe_names()? {
+        if matches!(name.as_str(), "source" | "provision") {
+            continue;
+        }
+        if temporary.is_some() || !name.strip_prefix(".write-").is_some_and(digest) {
+            return Err("QNX uncommitted preparation contains an unexpected member".into());
+        }
+        temporary = Some(name);
+    }
+    Ok(temporary)
+}
+
+fn publish_preparation(stage: &Dir, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_PREPARE_REPORT {
+        return Err("bootstrap observation exceeds bound".into());
+    }
+    if let Some(temporary) = preparation_temporary(stage)? {
+        let prefix = stage.read(&temporary, bytes.len(), 0o600)?;
+        if !bytes.starts_with(&prefix) {
+            return Err("QNX interrupted preparation contains different bytes".into());
+        }
+        stage.unlink_file(&temporary)?;
+    }
+    stage.write(PREPARE_REPORT, bytes, 0o600)?;
+    if stage.read(PREPARE_REPORT, MAX_PREPARE_REPORT, 0o600)? != bytes {
+        return Err("bootstrap observation readback differs".into());
+    }
+    Ok(())
 }
 
 /// Probe the executable format rather than a firmware-specific identity.
@@ -444,35 +452,55 @@ pub fn observe_stock(path: &str, challenge: &str) -> Result<()> {
     crate::fs::write_all(1, &bytes)
 }
 
+fn retained_preparation(parent: &Dir, transaction_id: &str) -> Result<Option<Vec<u8>>> {
+    let name = format!("voboost-stage-{transaction_id}");
+    if !parent.exists(&name)? {
+        return Ok(None);
+    }
+    let stage = parent.existing_child(&name)?;
+    if !stage.exists(PREPARE_REPORT)? {
+        return Ok(None);
+    }
+    let bytes = stage.read(PREPARE_REPORT, MAX_PREPARE_REPORT, 0o600)?;
+    let report = Stage::parse_mode(&bytes, transaction_id, true)?;
+    let root = parent.existing_child("voboost")?;
+    if report.root_device_id != format!("{}", crate::fs::stat(root.fd.0)?.st_dev) {
+        return Err("QNX preparation belongs to a different product filesystem".into());
+    }
+    stage.existing_child("source")?;
+    stage.existing_child("provision")?;
+    Ok(Some(bytes))
+}
+
 pub fn prepare_stage(path: &str, transaction_id: &str) -> Result<()> {
     // Pin the protected parent before any mutation, then probe the OEM entrypoints.
     let parent = bootstrap_parent(path, transaction_id)?;
+    if let Some(bytes) = retained_preparation(&parent, transaction_id)? {
+        return crate::fs::write_all(1, &bytes)
+            .map_err(|error| format!("bootstrap report stdout: {error}"));
+    }
     let startup = protected_file(STARTUP, 1024 * 1024)?;
     crate::install::probe_clusterboot_startup(&startup)?;
     let gauge = protected_file(GAUGE, 64 * 1024 * 1024)?;
     bootstrap_elf::probe(&gauge, true, &[])?;
     crate::elf::build_id(&gauge)?;
     probe_startup_dependencies()?;
+    let root = parent.child("voboost")?;
+    let _operation = crate::operation::Lock::initialize(&root)?;
+    // A concurrent helper may have published the report while probes ran.
+    if let Some(bytes) = retained_preparation(&parent, transaction_id)? {
+        return crate::fs::write_all(1, &bytes)
+            .map_err(|error| format!("bootstrap report stdout: {error}"));
+    }
     let report = directories(&parent, transaction_id, &startup, &gauge)
         .map_err(|error| format!("bootstrap directories: {error}"))?;
     let bytes =
         ascii_json(&report).map_err(|error| format!("bootstrap report encoding: {error}"))?;
-    if bytes.len() > 16384 {
-        return Err("bootstrap observation exceeds bound".into());
-    }
     let stage = parent
         .existing_child(&format!("voboost-stage-{transaction_id}"))
         .map_err(|error| format!("bootstrap stage reopen: {error}"))?;
-    stage
-        .write("prepare.json", &bytes, 0o600)
+    publish_preparation(&stage, &bytes)
         .map_err(|error| format!("bootstrap report publication: {error}"))?;
-    if stage
-        .read("prepare.json", 16384, 0o600)
-        .map_err(|error| format!("bootstrap report readback: {error}"))?
-        != bytes
-    {
-        return Err("bootstrap observation readback differs".into());
-    }
     crate::fs::write_all(1, &bytes).map_err(|error| format!("bootstrap report stdout: {error}"))
 }
 

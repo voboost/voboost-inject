@@ -5,7 +5,14 @@ use crate::{
     ipc::{Body, Direction, Message},
     sdk, Result,
 };
-use alloc::{boxed::Box, collections::BTreeMap, ffi::CString, format, string::String, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    ffi::CString,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_void},
@@ -299,15 +306,15 @@ unsafe extern "C" fn report(_user: *mut c_void, observation: *const sdk::Observa
     if !voboost_contract_core::printable(&reason, 128) {
         return;
     }
-    SHARED.with(|shared| {
+    let applied_reason = SHARED.with(|shared| {
         let Some(snapshot) = &mut shared.snapshot else {
-            return;
+            return None;
         };
         if o.revision != snapshot.revision {
-            return;
+            return None;
         }
         let Some(row) = snapshot.rows.iter_mut().find(|r| r.id == id) else {
-            return;
+            return None;
         };
         if o.lifecycle == 0
             && matches!(
@@ -319,11 +326,31 @@ unsafe extern "C" fn report(_user: *mut c_void, observation: *const sdk::Observa
                     | ObservedState::ReloadRequired
             )
         {
-            return;
+            return None;
         }
+        let applied =
+            state == ObservedState::Applied && (row.state != state || row.reason != reason);
+        let applied_reason = applied.then(|| reason.clone());
         row.state = state;
         row.reason = reason;
+        applied_reason
     });
+    if let Some(reason) = applied_reason {
+        let revision = o.revision.to_string();
+        let boot_ms = crate::engine::monotonic_ms().map(|time| time.to_string());
+        let mut fields = [
+            ("agent", id.as_str()),
+            ("revision", revision.as_str()),
+            ("observedBootMs", ""),
+        ];
+        let count = if let Some(time) = boot_ms.as_deref() {
+            fields[2].1 = time;
+            3
+        } else {
+            2
+        };
+        crate::diagnostic_ram::emit(true, "debug", "agent", reason.as_bytes(), &fields[..count]);
+    }
 }
 unsafe extern "C" fn resolve_host(path: *const c_char, symbol: *const c_char) -> *mut c_void {
     resources::resolve(path, symbol).unwrap_or_else(|| vbc_host_resolve(path, symbol))
@@ -703,6 +730,7 @@ unsafe fn apply(plan: Plan) -> Result<()> {
     let _ = plan.process;
     Ok(())
 }
+
 fn includes_pw(plan: &Plan) -> bool {
     plan.modules
         .iter()

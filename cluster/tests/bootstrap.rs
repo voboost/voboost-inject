@@ -37,7 +37,8 @@ fn stage_paths_and_device_identity_come_from_protected_created_directories() {
         .prepare_report_file
         .ends_with(&format!("voboost-stage-{tx}/prepare.json")));
     assert!(ascii_json(&report).unwrap().len() < 16384);
-    assert!(observed_stage(&parent, &tx).is_err());
+    let reopened = observed_stage(&parent, &tx).unwrap();
+    assert_eq!(ascii_json(&reopened).unwrap(), ascii_json(&report).unwrap());
     root.write("boot.json", b"preserved", 0o600).unwrap();
     root.write("installation.json", b"preserved", 0o600)
         .unwrap();
@@ -52,6 +53,89 @@ fn stage_paths_and_device_identity_come_from_protected_created_directories() {
     assert!(core::str::from_utf8(&expected).unwrap().contains(
         "\"rootMode\":448,\"existingBootfile\":true,\"existingInstallation\":true,\"startupFile\":"
     ));
+}
+
+#[test]
+fn prepared_transaction_replays_only_the_same_protected_observation() {
+    let (_temp, parent) = fixture();
+    let transaction = "a".repeat(64);
+    assert!(retained_preparation(&parent, &transaction)
+        .unwrap()
+        .is_none());
+    let mut report = observed_stage(&parent, &transaction).unwrap();
+    let stage = parent
+        .existing_child(&format!("voboost-stage-{transaction}"))
+        .unwrap();
+    assert!(retained_preparation(&parent, &transaction)
+        .unwrap()
+        .is_none());
+    report.effective_uid = 0;
+    report.root_uid = 0;
+    report.root = "/var/voboost".into();
+    report.bootfile = "/var/voboost/boot.json".into();
+    report.stage_directory = format!("/var/voboost-stage-{transaction}");
+    report.source_directory = format!("{}/source", report.stage_directory);
+    report.provision_directory = format!("{}/provision", report.stage_directory);
+    report.integration_file = format!("{}/integration.json", report.stage_directory);
+    report.receipt_file = format!("{}/receipt.json", report.stage_directory);
+    report.prepare_report_file = format!("{}/prepare.json", report.stage_directory);
+    let published = ascii_json(&report).unwrap();
+    stage.write("prepare.json", &published, 0o600).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            retained_preparation(&parent, &transaction).unwrap(),
+            Some(published.clone())
+        );
+    }
+    report.root_device_id = (report.root_device_id.parse::<u64>().unwrap() ^ 1).to_string();
+    stage
+        .write("prepare.json", &ascii_json(&report).unwrap(), 0o600)
+        .unwrap();
+    assert!(retained_preparation(&parent, &transaction).is_err());
+}
+
+#[test]
+fn interrupted_directory_creation_and_report_write_resume_the_same_stage() {
+    let (_temp, parent) = fixture();
+    let transaction = "b".repeat(64);
+    let stage = parent
+        .child(&format!("voboost-stage-{transaction}"))
+        .unwrap();
+    stage.child("source").unwrap();
+    assert!(!stage.exists("provision").unwrap());
+
+    let report = ascii_json(&observed_stage(&parent, &transaction).unwrap()).unwrap();
+    let temporary = format!(".write-{}", "c".repeat(64));
+    stage.write(&temporary, b"foreign bytes", 0o600).unwrap();
+    assert!(publish_preparation(&stage, &report).is_err());
+    assert_eq!(stage.read(&temporary, 64, 0o600).unwrap(), b"foreign bytes");
+    assert!(!stage.exists(PREPARE_REPORT).unwrap());
+
+    stage.write(&temporary, &report[..31], 0o600).unwrap();
+    publish_preparation(&stage, &report).unwrap();
+    assert!(!stage.exists(&temporary).unwrap());
+    assert_eq!(
+        stage
+            .read(PREPARE_REPORT, MAX_PREPARE_REPORT, 0o600)
+            .unwrap(),
+        report
+    );
+    assert!(observed_stage(&parent, &transaction).is_err());
+}
+
+#[test]
+fn uncommitted_stage_refuses_data_in_transfer_directory() {
+    let (_temp, parent) = fixture();
+    let transaction = "b".repeat(64);
+    let stage = parent
+        .child(&format!("voboost-stage-{transaction}"))
+        .unwrap();
+    let source = stage.child("source").unwrap();
+    source.write("unexpected", b"preserve", 0o600).unwrap();
+    assert!(observed_stage(&parent, &transaction).is_err());
+    assert_eq!(source.read("unexpected", 8, 0o600).unwrap(), b"preserve");
+    assert!(!stage.exists(PREPARE_REPORT).unwrap());
+    assert!(!stage.exists("provision").unwrap());
 }
 
 #[test]

@@ -502,6 +502,7 @@ fn request(a: &mut Authority, stream: &crate::tls::Stream, first_frame: &[u8]) -
     }
     stream.check_deadline()?;
     let _operation = crate::operation::Lock::existing(&a.root)?;
+    crate::install::update::require_serving(a)?;
     let request = a.request(&envelope)?;
     stream.check_deadline()?;
     if request.kind == RequestKind::Uninstall {
@@ -560,10 +561,14 @@ pub fn run(config: Config) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("native service requires root".into());
     }
-    let _ = crate::diagnostic_ram::attach(&config.pair_id, 0);
     ignore_socket_sigpipe()?;
     let tls = crate::tls::Api::original()?.server(&config.tls)?;
     let mut authority = Authority::open(config, 0, ProductRoots::default())?;
+    if let Ok(_operation) = crate::operation::Lock::existing(&authority.root) {
+        if matches!(authority.root.exists("restore.lock"), Ok(false)) {
+            let _ = crate::diagnostic_ram::prepare_and_attach(&authority.config.pair_id, 0);
+        }
+    }
     let mut previous_network_error = None;
     let listener = loop {
         match crate::net::tcp_listen(
@@ -604,6 +609,8 @@ pub fn run(config: Config) -> Result<()> {
     }
     let mut record = ServiceRecord::capture(&authority, true);
     let mut restart_log = crate::owner_restart::PreparationLog::default();
+    let mut update_log = crate::diagnostic_log::Transition::default();
+    let mut update_observed = false;
     {
         let _operation = crate::operation::Lock::existing(&authority.root)?;
         authority.root.write(
@@ -616,6 +623,12 @@ pub fn run(config: Config) -> Result<()> {
     loop {
         let reconciliation = (|| -> Result<bool> {
             let _operation = crate::operation::Lock::existing(&authority.root)?;
+            if !update_observed {
+                let result = crate::install::update::observe_started(&authority);
+                update_log.observe("product-update", &authority.daemon_epoch, &result);
+                update_observed = result.is_ok();
+            }
+            crate::install::update::require_serving(&authority)?;
             if authority.root.exists("shutdown.request")? {
                 let request: Shutdown = parse_canonical(
                     &authority

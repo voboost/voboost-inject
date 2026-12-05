@@ -380,8 +380,16 @@ pub(crate) fn prepare(pair: &str, owner: u32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn prepare_and_attach(pair: &str, owner: u32) -> Result<()> {
+    attach_mapping(map(&name(pair)?, owner, true)?)
+}
+
 pub(crate) fn attach(pair: &str, owner: u32) -> Result<()> {
     let mailbox = map(&name(pair)?, owner, false)?;
+    attach_mapping(mailbox)
+}
+
+fn attach_mapping(mailbox: *mut Mailbox) -> Result<()> {
     if ACTIVE
         .compare_exchange(
             ptr::null_mut(),

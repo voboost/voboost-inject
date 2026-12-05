@@ -39,6 +39,7 @@ fn active(a: &crate::engine::Authority, nonce: alloc::string::String) -> Result<
 pub fn exchange(a: &mut crate::engine::Authority, stream: &crate::tls::Stream) -> Result<()> {
     let _operation = crate::operation::Lock::existing(&a.root)?;
     a.live_pw = None; // A failed/new observation cannot preserve older suppression.
+    crate::install::update::require_serving(a)?;
     let now = crate::engine::monotonic_ms().ok_or("PW native clock unavailable")?;
     let challenge = active(a, crate::nonce()?)?;
     let mut pending = Pending::new(challenge.clone(), now)?;

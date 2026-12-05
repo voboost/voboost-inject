@@ -33,6 +33,7 @@ pub(crate) fn prepare(config: Config) -> Result<()> {
     let owner = crate::fs::uid()?;
     let kernel_boot = crate::fs::prepare_supervisor_boot_identity(owner)?;
     let root = Dir::open(&config.root, owner)?;
+    crate::install::update::require_startable(&root)?;
     require_unrevoked(&root, &kernel_boot)?;
     crate::fs::prepare_boot_identity(&config.boot_identity_file, &config.pair_id, owner)?;
     let installed = crate::install::supervisor_installation(&config)?;
@@ -178,6 +179,27 @@ fn receipt_matches(
         && fields.next() == Some("")
         && fields.next().is_none()
 }
+
+pub(crate) fn require_installed_marker(a: &Authority) -> Result<()> {
+    require_unrevoked(
+        &a.root,
+        &crate::fs::read_supervisor_boot_identity(crate::fs::uid()?)?,
+    )?;
+    let installed = crate::install::supervisor_installation(&a.config)?;
+    let expected = format!(
+        "VBCSUP1\n{}\n{}\n{}\n{}\n{}\n",
+        a.boot_id,
+        installed.identity(),
+        a.config.authority_epoch,
+        installed.bootfile(),
+        installed.implant_path()
+    );
+    if a.root.read(MARKER, 2048, 0o600)? != expected.as_bytes() {
+        return Err("supervisor delivery revoked".into());
+    }
+    Ok(())
+}
+
 fn observed_delivery(a: &Authority, executable: &str) -> Result<SupervisorDeliveryPermit> {
     if !matches!(
         executable,

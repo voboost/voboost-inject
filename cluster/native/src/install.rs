@@ -24,33 +24,10 @@ use voboost_contract_core::{
     },
     safe_path,
 };
-/// Structurally probed OEM launcher integrations. This changes only where the
-/// environment is inherited; runtime admission still verifies the actual process.
+pub(crate) use voboost_contract_core::qnx_install::{
+    QnxIntegration as Integration, QnxStartupProfile as StartupProfile,
+};
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum StartupProfile {
-    Clusterboot,
-}
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Integration {
-    pub schema_version: u32,
-    pub bootfile: String,
-    pub source_directory: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provision_directory: Option<String>,
-    pub startup_file: String,
-    pub original_sha256: String,
-    pub anchor: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub startup_profile: Option<StartupProfile>,
-    pub scope: RootScope,
-    pub root_device_id: String,
-    pub transaction_id: String,
-    pub challenge: String,
-    pub receipt_file: String,
-}
-#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Installation {
     schema_version: u32,
@@ -514,7 +491,7 @@ fn recovery_preflight(
                 signing_key(&config)?;
                 if root.exists("uninstall-intent.json")? {
                     let intent: UninstallIntent =
-                        parse_canonical(&root.read("uninstall-intent.json", 4096, 0o600)?, 4096)?;
+                        parse_canonical(&root.read("uninstall-intent.json", UNINSTALL_INTENT_LIMIT, 0o600)?, UNINSTALL_INTENT_LIMIT)?;
                     validate_uninstall_intent(&intent, &request)?;
                 }
                 offline_request = Some(request);
@@ -647,40 +624,6 @@ fn validate_recovery_installation(
     Ok(())
 }
 
-impl Integration {
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let value: Self = parse_canonical(bytes, 16384)?;
-        if value
-            .provision_directory
-            .as_deref()
-            .is_some_and(|p| !safe_path(p))
-            || value.schema_version != 1
-            || ![
-                &value.bootfile,
-                &value.source_directory,
-                &value.startup_file,
-                &value.receipt_file,
-            ]
-            .iter()
-            .all(|v| safe_path(v))
-            || ![
-                &value.original_sha256,
-                &value.transaction_id,
-                &value.challenge,
-            ]
-            .iter()
-            .all(|v| digest(v))
-            || !voboost_contract_core::printable(&value.root_device_id, 128)
-            || value.anchor.is_empty()
-            || value.anchor.len() > 2048
-            || !value.anchor.is_ascii()
-            || value.anchor.contains('\0')
-        {
-            return Err("explicit native integration input rejected".into());
-        }
-        Ok(value)
-    }
-}
 fn source(dir: &Dir, name: &str, max: usize) -> Result<Vec<u8>> {
     dir.read(name, max, 0o600)
         .or_else(|_| dir.read(name, max, 0o700))
@@ -784,6 +727,20 @@ fn bundle(
     );
     Ok((manifest, catalog, files))
 }
+
+fn bundle_identities(files: &BTreeMap<String, Vec<u8>>) -> Vec<FileIdentity> {
+    files
+        .iter()
+        .map(|(name, bytes)| FileIdentity {
+            file: name.clone(),
+            size: bytes.len() as u64,
+            sha256: hash(bytes),
+        })
+        .collect()
+}
+
+#[path = "install_update.rs"]
+pub(crate) mod update;
 fn trim_shell_space(mut line: &[u8]) -> &[u8] {
     while line
         .first()
@@ -1275,18 +1232,12 @@ pub fn install(input: Integration) -> Result<()> {
     installed.extend_from_slice(insertion.as_bytes());
     installed.extend_from_slice(&original[position..]);
     let bin = root.child("bin")?;
-    let mut installed_files = Vec::new();
     for (name, bytes) in &files {
         let mode = installed_artifact_mode(name);
         bin.write(name, bytes, mode)?;
         if bin.read(name, bytes.len(), mode)? != *bytes {
             return Err("bootstrap copy readback differs".into());
         }
-        installed_files.push(FileIdentity {
-            file: name.clone(),
-            size: bytes.len() as u64,
-            sha256: hash(bytes),
-        });
     }
     root.write("startup.original", &original, 0o600)?;
     let proof = Installation {
@@ -1298,7 +1249,7 @@ pub fn install(input: Integration) -> Result<()> {
         startup_mode: mode,
         release_manifest_sha256: manifest.digest()?,
         catalog_sha256: manifest.agent_catalog_sha256()?.into(),
-        files: installed_files,
+        files: bundle_identities(&files),
         supervisor_config: None,
     };
     crate::install_layout::write_state(&root, &ascii_json(&proof)?)?;
@@ -1450,7 +1401,19 @@ struct UninstallIntent {
     #[serde(rename = "kernelBootTime")]
     boot: UninstallBoot,
     ram_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization: Option<UninstallAuthorization>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UninstallAuthorization {
+    request: voboost_contract_core::cluster::Request,
+    daemon_epoch: String,
+}
+
+const UNINSTALL_PREPARATION: &str = "uninstall-preparation.bin";
+const UNINSTALL_INTENT_LIMIT: usize = 16 * 1024;
 
 fn validate_uninstall_intent(
     intent: &UninstallIntent,
@@ -1519,7 +1482,7 @@ pub fn prepare_remove(transaction: &str) -> Result<()> {
     }
     let root = Dir::open(&config.root, 0)?;
     let intent: UninstallIntent =
-        parse_canonical(&root.read("uninstall-intent.json", 4096, 0o600)?, 4096)?;
+        parse_canonical(&root.read("uninstall-intent.json", UNINSTALL_INTENT_LIMIT, 0o600)?, UNINSTALL_INTENT_LIMIT)?;
     if intent.schema_version != 1
         || intent.transaction_id != transaction
         || root.read("restore.lock", 256, 0o600)? != ascii_json(transaction)?
@@ -1661,6 +1624,7 @@ pub fn finish_remove(transaction: &str) -> Result<()> {
     {
         return Err("native remove cleanup lacks final absence".into());
     }
+    crate::fs::remove_supervisor_boot_identity(0)?;
     crate::fs::purge_private_tree(&stage)?;
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -1812,7 +1776,7 @@ pub fn uninstall(input: FinalizeInput) -> Result<()> {
     }
     let root = Dir::open(&config.root, owner)?;
     let intent: UninstallIntent =
-        parse_canonical(&root.read("uninstall-intent.json", 4096, 0o600)?, 4096)?;
+        parse_canonical(&root.read("uninstall-intent.json", UNINSTALL_INTENT_LIMIT, 0o600)?, UNINSTALL_INTENT_LIMIT)?;
     let proof: Installation = parse_canonical(&crate::install_layout::read_state(&root)?, 65536)?;
     let fence = ascii_json(&input.transaction_id)?;
     if intent.schema_version != 1
@@ -1922,7 +1886,10 @@ pub fn prepare_service_uninstall(
         request,
         &authority.boot_id,
         &authority.daemon_epoch,
-        || crate::service::controller(authority, true).map(|value| value.is_some()),
+        // The signed preparation report authorizes a real QNX reboot. Do
+        // not hold it until a resident UI process receives another frame.
+        // Its processes and effects are verified absent on the next boot.
+        || Ok(false),
     )
 }
 
@@ -1936,6 +1903,7 @@ fn prepare_uninstall(
     use voboost_contract_core::domain_operation::{AbsenceStartup, InstalledEvidence};
     let owner = crate::fs::uid()?;
     let root = Dir::open(&config.root, owner)?;
+    update::require_removable(&root, config)?;
     let proof: Installation = parse_canonical(&crate::install_layout::read_state(&root)?, 65536)?;
     if proof.schema_version != 1
         || request.kind != voboost_contract_core::cluster::RequestKind::Uninstall
@@ -1962,7 +1930,7 @@ fn prepare_uninstall(
     let fence = ascii_json(&request.transaction_id)?;
     let mut intent = if root.exists("uninstall-intent.json")? {
         let intent: UninstallIntent =
-            parse_canonical(&root.read("uninstall-intent.json", 4096, 0o600)?, 4096)?;
+            parse_canonical(&root.read("uninstall-intent.json", UNINSTALL_INTENT_LIMIT, 0o600)?, UNINSTALL_INTENT_LIMIT)?;
         validate_uninstall_intent(&intent, request)?;
         intent
     } else {
@@ -1972,21 +1940,47 @@ fn prepare_uninstall(
             challenge: request.challenge.clone(),
             boot: UninstallBoot::current(owner)?,
             ram_token: boot_id.into(),
+            authorization: None,
         }
     };
     // A renewed preparation of a legacy intent requires another real reboot.
     if matches!(intent.boot, UninstallBoot::KernelTime(_)) {
         intent.boot = UninstallBoot::current(owner)?;
     }
-    // Fence future delivery before changing any OEM startup files.
-    crate::supervisor_delivery::revoke(&root)?;
+    if let Some(authorization) = &intent.authorization {
+        if ascii_json(&authorization.request)? != ascii_json(request)?
+            || !digest(&authorization.daemon_epoch)
+        {
+            return Err("native uninstall retained authorization differs".into());
+        }
+    } else {
+        intent.authorization = Some(UninstallAuthorization {
+            request: request.clone(),
+            daemon_epoch: daemon_epoch.into(),
+        });
+    }
+    // Persist the admitted request before modifying startup. A recovery process
+    // can complete this exact request after a reboot without the TLS listener.
     let intent_bytes = ascii_json(&intent)?;
     if !root.exists("uninstall-intent.json")?
-        || root.read("uninstall-intent.json", 4096, 0o600)? != intent_bytes
+        || root.read("uninstall-intent.json", UNINSTALL_INTENT_LIMIT, 0o600)? != intent_bytes
     {
         root.write("uninstall-intent.json", &intent_bytes, 0o600)?;
     }
+    crate::supervisor_delivery::revoke(&root)?;
     root.write("restore.lock", &fence, 0o600)?;
+    if root.exists(UNINSTALL_PREPARATION)? {
+        let report = root.read(UNINSTALL_PREPARATION, 65536, 0o600)?;
+        let restored = voboost_contract_core::domain_operation::verify_qnx_restoration(
+            &report,
+            &signing_key(config)?.verifying_key(),
+            request,
+        )?;
+        if current != original || restored.original_sha256 != proof.original_sha256 {
+            return Err("native uninstall preparation no longer matches startup".into());
+        }
+        return Ok(report);
+    }
     let input = Integration {
         schema_version: 1,
         bootfile: proof.bootfile.clone(),
@@ -2017,7 +2011,9 @@ fn prepare_uninstall(
         },
         stop_resident,
     )?;
-    signed_report(
+    let daemon_epoch = &intent.authorization.as_ref()
+        .ok_or("native uninstall authorization was not retained")?.daemon_epoch;
+    let report = signed_report(
         config,
         &input,
         DomainOperationReport {
@@ -2032,8 +2028,8 @@ fn prepare_uninstall(
             generation_id: None,
             desired_revision: 0,
             desired_sha256: voboost_contract_core::cluster::desired_digest(&[])?,
-            boot_id: Some(boot_id.into()),
-            daemon_epoch: Some(daemon_epoch.into()),
+            boot_id: Some(intent.ram_token.clone()),
+            daemon_epoch: Some(daemon_epoch.clone()),
             installed_evidence: Some(InstalledEvidence::QnxRestored {
                 startup: AbsenceStartup {
                     path: proof.startup_file,
@@ -2045,7 +2041,41 @@ fn prepare_uninstall(
                 reason,
             }),
         },
-    )
+    )?;
+    root.write(UNINSTALL_PREPARATION, &report, 0o600)?;
+    Ok(report)
+}
+
+/// Resume only a request previously admitted by the paired, authenticated service.
+pub fn recover_remove_preparation(transaction: &str) -> Result<()> {
+    if !digest(transaction) || crate::fs::uid()? != 0 {
+        return Err("native removal preparation recovery authority rejected".into());
+    }
+    let root = Dir::open("/var/voboost", 0)?;
+    let _operation = crate::operation::Lock::existing(&root)?;
+    let config = Config::parse(&root.read("boot.json", 16384, 0o600)?)?;
+    if config.root != "/var/voboost" {
+        return Err("native removal preparation recovery root differs".into());
+    }
+    let intent: UninstallIntent = parse_canonical(
+        &root.read("uninstall-intent.json", UNINSTALL_INTENT_LIMIT, 0o600)?,
+        UNINSTALL_INTENT_LIMIT,
+    )?;
+    let authorization = intent.authorization.as_ref()
+        .ok_or("native removal preparation has no retained authorization")?;
+    if intent.transaction_id != transaction || !digest(&authorization.daemon_epoch) {
+        return Err("native removal preparation recovery transaction differs".into());
+    }
+    authorization.request.validate()?;
+    validate_uninstall_intent(&intent, &authorization.request)?;
+    let receipt = prepare_uninstall(
+        &config,
+        &authorization.request,
+        &intent.ram_token,
+        &authorization.daemon_epoch,
+        || Ok(false),
+    )?;
+    crate::fs::write_all(1, &receipt)
 }
 
 fn prepare_restoration(
