@@ -29,6 +29,7 @@ export const SELINUX_LABEL_CONTRACT = Object.freeze({
     { symbol: "INSTALLED_STATE", path: "/data/voboost/install/state.json", pattern: "/data/voboost/install/(?:state\\.json|\\.state\\.json\\.tmp)", context: "u:object_r:voboost_installed_state_file:s0" },
     { symbol: "INSTALL_ROOT", path: "/data/voboost/install", pattern: "/data/voboost/install", context: "u:object_r:voboost_install_root_dir:s0" },
     { symbol: "INSTALL_TREE", path: "/data/voboost/install/<tx>", pattern: "/data/voboost/install/.*", context: "u:object_r:voboost_install_staging_file:s0" },
+    { symbol: "ICU_TREE", path: "/data/voboost/run/icu", pattern: "/data/voboost/run/icu(/.*)?", context: "u:object_r:voboost_icu_file:s0" },
     { symbol: "RESTORE_PREPARE", path: "/data/voboost/run/restore-prepare", pattern: "/data/voboost/run/restore-prepare", context: "u:object_r:voboost_recovery_file:s0" },
     { symbol: "RESTORE_PREPARE_JOURNAL", path: "/data/voboost/run/restore-prepare/restore-journal.json", pattern: "/data/voboost/run/restore-prepare/restore-journal\\.json", context: "u:object_r:voboost_recovery_file:s0" },
     { symbol: "RESTORE_PREPARE_TEMP", path: "/data/voboost/run/restore-prepare/.restore-journal.json.tmp", pattern: "/data/voboost/run/restore-prepare/\\.restore-journal\\.json\\.tmp", context: "u:object_r:voboost_recovery_file:s0" },

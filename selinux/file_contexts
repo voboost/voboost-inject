@@ -17,6 +17,7 @@
 /data/voboost/install/(?:state\.json|\.state\.json\.tmp) u:object_r:voboost_installed_state_file:s0
 /data/voboost/install                            u:object_r:voboost_install_root_dir:s0
 /data/voboost/install/.*                         u:object_r:voboost_install_staging_file:s0
+/data/voboost/run/icu(/.*)?                      u:object_r:voboost_icu_file:s0
 /data/voboost/run/restore-prepare                u:object_r:voboost_recovery_file:s0
 /data/voboost/run/restore-prepare/restore-journal\.json u:object_r:voboost_recovery_file:s0
 /data/voboost/run/restore-prepare/\.restore-journal\.json\.tmp u:object_r:voboost_recovery_file:s0

@@ -36,6 +36,7 @@ assert.throws(() => generate("type voboost; allowxperm voboost can_device:chr_fi
 const rules = readFileSync("selinux/rules.gen.h", "utf8");
 for (const [domain, label] of [
   ["voboost_install", "exported3_system_prop"],
+  ["voboost_uninstall", "exported3_system_prop"],
   ["voboost_install", "exported_default_prop"],
   ["voboost", "exported_default_prop"],
 ]) {

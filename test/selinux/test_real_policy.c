@@ -159,38 +159,53 @@ static const char *block_test_type_name(policydb_t *pdb, uint32_t value) {
     exit(1);
 }
 
-static void require_qnx_tcp_client(policydb_t *pdb) {
-    const char *port_type = NULL;
+static const char *qnx_port_type(policydb_t *pdb, unsigned port) {
     for (ocontext_t *o = pdb->ocontexts[OCON_PORT]; o; o = o->next) {
-        if (o->u.port.protocol == 6 && o->u.port.low_port <= 8000 &&
-            o->u.port.high_port >= 8000) {
-            port_type = block_test_type_name(pdb, o->context[0].type);
-            break;
-        }
+        if (o->u.port.protocol == 6 && o->u.port.low_port <= port && o->u.port.high_port >= port)
+            return block_test_type_name(pdb, o->context[0].type);
     }
-    if (!port_type) {
-        for (ocontext_t *o = pdb->ocontexts[OCON_ISID]; o; o = o->next)
-            if (o->sid[0] == SECINITSID_PORT)
-                port_type = block_test_type_name(pdb, o->context[0].type);
+    for (ocontext_t *o = pdb->ocontexts[OCON_ISID]; o; o = o->next)
+        if (o->sid[0] == SECINITSID_PORT)
+            return block_test_type_name(pdb, o->context[0].type);
+    return NULL;
+}
+
+static void require_qnx_tcp_client(policydb_t *pdb) {
+    const char *client[] = {"create", "connect", "read", "write", "getattr", "getopt", "setopt", "shutdown"};
+    const char *socket_type = "voboost_cluster_socket";
+    uint32_t socket = type_value(pdb, socket_type);
+    role_datum_t *role = hashtab_search(pdb->p_roles.table, "r");
+    if (!socket || !role || !ebitmap_get_bit(&role->types.types, socket - 1)) {
+        fprintf(stderr, "FAIL: QNX TCP transition target has no subject role\n"); exit(1);
     }
-    if (!port_type || strcmp(port_type, "port")) {
-        fprintf(stderr, "FAIL: QNX TCP8000 fixture port context changed\n"); exit(1);
+    if (!effective_allow_has(pdb, "netd", socket_type, "tcp_socket", "getopt", NULL)) {
+        fprintf(stderr, "FAIL: netd cannot inspect the QNX client socket\n"); exit(1);
     }
-    const char *client[] = {"create", "connect", "read", "write", "getopt", "setopt", "shutdown"};
     const char *server[] = {"bind", "listen", "accept"};
     for (unsigned i = 0; i < sizeof(client)/sizeof(client[0]); i++)
-        if (!effective_allow_has(pdb, "voboost", "voboost", "tcp_socket", client[i], NULL)) {
+        if (!effective_allow_has(pdb, "voboost", socket_type, "tcp_socket", client[i], NULL)) {
             fprintf(stderr, "FAIL: missing QNX TCP client %s\n", client[i]); exit(1);
         }
-    if (!effective_allow_has(pdb, "voboost", port_type, "tcp_socket", "name_connect", NULL)) {
-        fprintf(stderr, "FAIL: missing QNX port name_connect\n"); exit(1);
+    const unsigned ports[] = {4433, 8000};
+    for (unsigned i = 0; i < sizeof(ports)/sizeof(ports[0]); i++) {
+        const char *port_type = qnx_port_type(pdb, ports[i]);
+        if (!port_type ||
+            !effective_allow_has(pdb, socket_type, port_type, "tcp_socket", "name_connect", NULL) ||
+            effective_allow_has(pdb, "voboost", port_type, "tcp_socket", "name_connect", NULL)) {
+            fprintf(stderr, "FAIL: QNX TCP%u client socket has incorrect name_connect\n", ports[i]); exit(1);
+        }
     }
     for (unsigned i = 0; i < sizeof(server)/sizeof(server[0]); i++)
-        if (effective_allow_has(pdb, "voboost", "voboost", "tcp_socket", server[i], NULL)) {
+        if (effective_allow_has(pdb, "voboost", socket_type, "tcp_socket", server[i], NULL)) {
             fprintf(stderr, "FAIL: unexpected QNX TCP server %s\n", server[i]); exit(1);
         }
     if (effective_allow_has(pdb, "voboost", "proc_net", "file", "read", NULL)) {
         fprintf(stderr, "FAIL: unexpected QNX proc_net access\n"); exit(1);
+    }
+    if (!effective_allow_has(pdb, "voboost", "voboost_icu_file", "file", "map", NULL) ||
+        effective_allow_has(pdb, "voboost", "voboost_icu_file", "file", "execute", NULL) ||
+        effective_allow_has(pdb, "voboost", "system_file", "dir", "read", NULL)) {
+        fprintf(stderr, "FAIL: ICU cache policy escaped its data tree\n"); exit(1);
     }
 }
 
@@ -535,6 +550,23 @@ static void require_native_can_and_pid_metadata(policydb_t *pdb) {
     if (!bounded_allow_has(pdb, runtime_identity, manager_identity, "dir", "search") ||
         !bounded_allow_has(pdb, runtime_identity, type_value(pdb, "tmpfs"), "dir", "search")) {
         fprintf(stderr, "FAIL: early input traversal denied through bounds\n");
+        exit(1);
+    }
+    /* Early settings lookup crosses the OEM package directory. Allow traversal
+     * of the known path while keeping other system app data inaccessible. */
+    const char *system_app_data = "system_app_data_file";
+    if (!bounded_allow_has(pdb, runtime_identity, type_value(pdb, system_app_data),
+                           "dir", "getattr")) {
+        fprintf(stderr, "FAIL: early OEM settings package directory getattr denied\n");
+        exit(1);
+    }
+    if (!bounded_allow_has(pdb, runtime_identity, type_value(pdb, system_app_data),
+                           "dir", "search") ||
+        effective_allow_has(pdb, "voboost", system_app_data, "dir", "read", NULL) ||
+        effective_allow_has(pdb, "voboost", system_app_data, "dir", "add_name", NULL) ||
+        effective_allow_has(pdb, "voboost", system_app_data, "file", "read", NULL) ||
+        effective_allow_has(pdb, "voboost", system_app_data, "file", "write", NULL)) {
+        fprintf(stderr, "FAIL: early OEM settings package traversal differs\n");
         exit(1);
     }
     if (effective_allow_has(pdb, "voboost", "servicemanager", "file", "write", NULL) ||
@@ -1346,6 +1378,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: daemon cannot execute its fixed signed QNX courier\n");
         return 1;
     }
+    if (!allow_has(pdb, "voboost_restore", "zygote_exec", "file", "execute",
+                   "execute_no_trans") ||
+        !allow_has(pdb, "voboost_restore", "zygote_exec", "file", "read", "map") ||
+        allow_has(pdb, "voboost_restore", "zygote_exec", "file", "entrypoint", NULL)) {
+        fprintf(stderr, "FAIL: Restore cannot execute its fixed signed locale helper\n");
+        return 1;
+    }
     if (!allow_has(pdb, "voboost_uninstall", "shell_exec", "file", "execute",
                    "execute_no_trans") ||
         allow_has(pdb, "voboost_uninstall", "shell_exec", "file", "entrypoint",
@@ -1394,10 +1433,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *property_domains[] = {
-        "voboost_install", "voboost_install", "voboost", "voboost_uninstall"
+        "voboost_install", "voboost_uninstall", "voboost_install", "voboost", "voboost_uninstall"
     };
     const char *property_types[] = {
-        "exported3_system_prop", "exported_default_prop", "exported_default_prop", "default_prop"
+        "exported3_system_prop", "exported3_system_prop", "exported_default_prop",
+        "exported_default_prop", "default_prop"
     };
     const char *property_reads[] = { "read", "open", "getattr", "map" };
     for (size_t i = 0; i < sizeof(property_domains) / sizeof(property_domains[0]); ++i) {

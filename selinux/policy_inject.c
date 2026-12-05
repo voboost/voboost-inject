@@ -549,6 +549,14 @@ int voboost_policy_inject(policydb_t *pdb)
         for (unsigned a = 0; a < t->attrs_len; a++) {
             set_attr(pdb, val, t->attrs[a]);
         }
+        /* A TCP socket created by the runtime inherits its subject role.
+         * Keep the transition target valid for that role without making it
+         * a process domain or adding any socket permissions. */
+        if (!strcmp(t->name, "voboost_cluster_socket") &&
+            add_to_init_role(pdb, val) != 0) {
+            klog("failed to add %s to role", t->name);
+            return -1;
+        }
         if (!strcmp(t->name, "voboost") ||
             !strcmp(t->name, "voboost_install") ||
             !strcmp(t->name, "voboost_restore") ||
@@ -643,7 +651,7 @@ int voboost_policy_inject(policydb_t *pdb)
          * bounded (T == voboost, e.g. all `self` checks) the kernel computes
          * the mask against (init, init). Mirror voboost grants onto init
          * accordingly or they are silently stripped. */
-        if (src_is_ours) {
+        if (src_is_ours && pdb->type_val_to_struct[sval - 1]->bounds) {
             uint32_t init_val = type_value(pdb, "init");
             int tgt_is_voboost =
                 !strcmp(r->tgt, "voboost") ||

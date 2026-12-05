@@ -81,7 +81,8 @@ static void build_base(policydb_t *p) {
         "shell_exec",    "labeledfs",     "system_file",
         "vendor_file",   "vendor_overlay_file",
         "system_data_file", "app_data_file", "kmsg_device",
-        "zygote_exec", "block_device"
+        "zygote_exec", "block_device", "tmpfs", "dalvik_prop",
+        "qg_data_file", "can_early_token_dir", "can_early_data_file"
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         add_type_raw(p, types[i], TYPE_TYPE);
@@ -122,11 +123,14 @@ static void build_base(policydb_t *p) {
     const char *sock_file_perms[] = {"write", "open", "read", "getattr"};
     const char *stream_perms[] = {"connectto", "create", "bind", "connect",
                                   "accept", "read", "write", "setopt"};
+    const char *tcp_perms[] = {"create", "connect", "read", "write", "getattr",
+                              "getopt", "setopt", "shutdown"};
     const char *property_perms[] = {"set"};
     const char *filesystem_perms[] = {"remount"};
     const char *chr_perms[] = {"open", "write", "getattr", "append"};
     add_class(p, "sock_file", sock_file_perms, 4);
     add_class(p, "unix_stream_socket", stream_perms, 8);
+    add_class(p, "tcp_socket", tcp_perms, sizeof(tcp_perms) / sizeof(*tcp_perms));
     add_class(p, "property_service", property_perms, 1);
     add_class(p, "filesystem", filesystem_perms, 1);
     add_class(p, "chr_file", chr_perms, 4);
@@ -256,6 +260,19 @@ int main(void) {
     CHECK(voboost_policy_inject(&pdb) == 0, "inject succeeds");
 
     CHECK(voboost_policy_applied(&pdb), "applied after inject");
+    CHECK(allow_present(&pdb, "voboost", "dalvik_prop", "file",
+                        bit_for(&pdb, "file", "map")),
+          "ART can read its property area");
+    CHECK(allow_present(&pdb, "voboost", "voboost_tmpfs", "file",
+                        bit_for(&pdb, "file", "map")) &&
+              !allow_present(&pdb, "voboost", "tmpfs", "file",
+                             bit_for(&pdb, "file", "map")),
+          "ART memory permission is scoped to voboost");
+    CHECK(allow_present(&pdb, "voboost", "qg_data_file", "dir",
+                        bit_for(&pdb, "dir", "search")) &&
+              !allow_present(&pdb, "voboost", "qg_data_file", "file",
+                             bit_for(&pdb, "file", "read")),
+          "shared OEM label permits directory traversal only");
     /* This platform has block devices but no OEM vdh_device target. */
     CHECK(get_type(&pdb, "vdh_device") == NULL, "optional OEM NV type is not manufactured");
     CHECK(!allow_present(&pdb, "voboost", "block_device", "blk_file",
@@ -272,6 +289,16 @@ int main(void) {
 
     /* Attribute membership: voboost has domain+mlstrustedsubject bits. */
     uint32_t v = val(&pdb, "voboost");
+    class_datum_t *tcp = get_class(&pdb, "tcp_socket");
+    avtab_key_t cluster_socket = {
+        .source_type = (uint16_t)v,
+        .target_type = (uint16_t)v,
+        .target_class = (uint16_t)tcp->s.value,
+        .specified = AVTAB_TRANSITION,
+    };
+    avtab_datum_t *socket_transition = avtab_search(&pdb.te_avtab, &cluster_socket);
+    CHECK(socket_transition && socket_transition->data == val(&pdb, "voboost_cluster_socket"),
+          "Cluster TCP sockets receive the isolated socket label");
     uint32_t dom = val(&pdb, "domain");
     uint32_t mls = val(&pdb, "mlstrustedsubject");
     CHECK(ebitmap_get_bit(&pdb.type_attr_map[v - 1], dom - 1),
@@ -465,6 +492,16 @@ int main(void) {
                         bit_for(&pdb, "lnk_file", "read") |
                             bit_for(&pdb, "lnk_file", "getattr")),
           "voboost-uninstall resolves the fixed package-data compatibility alias");
+
+    uint32_t create_directory = bit_for(&pdb, "dir", "create");
+    CHECK(create_directory != 0, "directory creation exists in the policy fixture");
+    CHECK(allow_present(&pdb, "voboost_uninstall", "voboost_recovery_file", "dir",
+                        create_directory | bit_for(&pdb, "dir", "add_name") |
+                            bit_for(&pdb, "dir", "write")),
+          "uninstaller can create and publish its private QNX recovery snapshot");
+    CHECK(!allow_present(&pdb, "voboost_uninstall", "app_data_file", "dir", create_directory) &&
+              !allow_present(&pdb, "su", "voboost_recovery_file", "dir", create_directory),
+          "private snapshot creation does not extend to application data or the desktop shell");
 
     /* self-rules: ptrace/getsched/setsched/signal on own process. */
     uint32_t sigmask = bit_for(&pdb, "process", "ptrace") |

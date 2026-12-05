@@ -48,6 +48,9 @@ for (const [path, context] of [
   }
 }
 assert.equal(contextFor("/data/voboost/run/unknown.json"), SELINUX_LABEL_CONTRACT.root);
+assert.equal(contextFor("/data/voboost/run/icu"), "u:object_r:voboost_icu_file:s0");
+assert.equal(contextFor("/data/voboost/run/icu/icudt60l.dat"), "u:object_r:voboost_icu_file:s0");
+assert.equal(contextFor("/data/voboost/run/icu-unowned"), SELINUX_LABEL_CONTRACT.root);
 assert.equal(contextFor("/data/voboost/install/.state.json.tmp"), "u:object_r:voboost_installed_state_file:s0");
 for (const suffix of ["/stateXjson", "/nested/state.json", "/state.json.extra"]) {
   assert.equal(contextFor("/data/voboost/install" + suffix), "u:object_r:voboost_install_staging_file:s0");

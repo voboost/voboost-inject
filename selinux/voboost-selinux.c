@@ -749,6 +749,8 @@ static int relabel_tree_fd(int directory_fd, const char *logical_path,
             child_label = VOBOOST_CONTEXT_RESTORE;
         } else if (!strcmp(child, VOBOOST_PATH_UNINSTALL)) {
             child_label = VOBOOST_CONTEXT_UNINSTALL;
+        } else if (!strcmp(child, VOBOOST_PATH_ICU_TREE)) {
+            child_label = VOBOOST_CONTEXT_ICU_TREE;
         } else if (prepare_directory || prepare_member) {
             child_label = VOBOOST_CONTEXT_RESTORE_PREPARE;
         } else if (!strcmp(child, VOBOOST_PATH_RESTORE_REPLY)) {

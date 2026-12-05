@@ -32,6 +32,7 @@ typeattribute voboost mlstrustedsubject;
 # The abstract OTA listener has its own object type. The daemon retains its
 # init-bounded process domain and authenticates each peer after accept.
 type voboost_ota_socket;
+type voboost_cluster_socket;
 typeattribute voboost_ota_socket mlstrustedsubject;
 allow voboost self:process setsockcreate;
 allow voboost voboost_ota_socket:unix_stream_socket {
@@ -289,6 +290,7 @@ allow voboost_restore system_file:file { entrypoint read open getattr execute ex
 allow voboost_restore voboost_selinux_exec:file { create read write open getattr setattr unlink rename execute execute_no_trans map relabelfrom relabelto };
 allow voboost_restore voboost:dir { search read open getattr };
 allow voboost_restore voboost:file { read open getattr };
+allow voboost_restore voboost:process getattr;
 # v38 diag: restore-runtime-apply probes the enforcing state before
 # committing ("read SELinux enforcing: Permission denied") — the identical
 # rail install already has; plus the app-data handoff probe symmetric with
@@ -304,6 +306,9 @@ allow voboost_restore app_data_file:dir search;
 # "read SELinux enforcing: Permission denied".
 allow voboost_install selinuxfs:filesystem getattr;
 allow voboost_install selinuxfs:file { read open getattr };
+# The post-reboot uninstaller only reads the active enforcement mode.
+allow voboost_uninstall selinuxfs:dir search;
+allow voboost_uninstall selinuxfs:file { read open getattr };
 allow voboost selinuxfs:filesystem getattr;
 allow voboost selinuxfs:file { read open getattr };
 allow voboost_restore security_file:dir { search read open getattr };
@@ -552,6 +557,19 @@ allow voboost voboost_data_file:sock_file {
     create read write open getattr setattr unlink
 };
 
+# The standalone certificate verifier enumerates and maps its own ICU data.
+# System directory permissions are unchanged. The cache contains only data.
+type voboost_icu_file;
+typeattribute voboost_icu_file file_type;
+typeattribute voboost_icu_file data_file_type;
+type_transition voboost voboost_data_file:dir voboost_icu_file "icu";
+allow voboost voboost_icu_file:dir { create read write open add_name remove_name search getattr setattr lock };
+allow voboost voboost_icu_file:file { create read write open getattr setattr unlink rename map };
+allow voboost_relabel voboost_icu_file:dir { search read open getattr relabelfrom relabelto };
+allow voboost_relabel voboost_icu_file:file { read open getattr relabelfrom relabelto };
+allow voboost_uninstall voboost_icu_file:dir { search read open getattr write remove_name rmdir relabelfrom };
+allow voboost_uninstall voboost_icu_file:file { read open getattr unlink relabelfrom };
+
 # The app may connect to the daemon-owned fixed log-ingress filesystem socket
 # and the fixed abstract OTA socket. DAC protects the filesystem socket;
 # SO_PEERCRED, packages.list, process identity, and the committed installed APK
@@ -674,8 +692,9 @@ allow voboost_uninstall voboost_generation_file:file {
 # Journal/marker mutation passes through matching temps before the rename, so
 # the dir needs add_name/remove_name alongside the read rails; terminal
 # cleanup rmdir's the transaction directory itself.
+# The uninstaller creates the private Cluster snapshot under its recovery transaction.
 allow voboost_uninstall voboost_recovery_file:dir {
-    search read open getattr write add_name remove_name rename setattr rmdir
+    create search read open getattr write add_name remove_name rename setattr rmdir
 };
 allow voboost_uninstall voboost_recovery_file:file {
     read open getattr write append create setattr unlink rename lock ioctl
@@ -766,7 +785,7 @@ allow voboost voboost_generation_file:dir {
     create read write open add_name remove_name search getattr setattr rename rmdir
 };
 allow voboost voboost_generation_file:file {
-    create read write open getattr setattr unlink rename append lock ioctl
+    create read write open getattr setattr unlink rename append lock ioctl map
 };
 
 # Global operation authority is separated from ordinary runtime data. Runtime
@@ -861,6 +880,8 @@ allow voboost_install voboost_generation_file:dir { search read open getattr };
 # (65 bytes, mode 0444) after the daemon ack; without the file-level read the
 # install-agents phase fails terminally with "open /data/voboost/generations/
 # current: Permission denied" (v29 gate, operation.json error).
+# The bounded transport maps the admitted core DEX through its verified descriptor.
+allow init voboost_generation_file:file map;
 allow voboost_install voboost_generation_file:file { read open getattr };
 # Terminal install-cleanup tail (v30 permissive census, one hit each): the
 # installer re-owns the consumed staging directory root (dir write), chowns
@@ -1070,6 +1091,8 @@ allow voboost_restore powerctl_prop:property_service set;
 allow voboost_restore toolbox_exec:file { read getattr execute execute_no_trans open map };
 allow voboost_restore shell_exec:file { read getattr execute execute_no_trans open map };
 allow voboost_restore system_file:file { read open getattr execute execute_no_trans map };
+# The retained signed locale cleanup helper runs under Restore with child capabilities removed.
+allow voboost_restore zygote_exec:file { read getattr open execute execute_no_trans map };
 allow voboost_restore system_file:dir { search read open write add_name remove_name getattr };
 allow voboost_restore vendor_file:file { read write open getattr create unlink rename setattr relabelfrom relabelto };
 allow voboost_restore vendor_file:dir { search read open write add_name remove_name getattr };
@@ -1220,23 +1243,29 @@ allow voboost_relabel system_data_root_file:dir { search read open getattr relab
 allow voboost_relabel proc:dir search;
 allow voboost_relabel default_prop:file { read open getattr map };
 
-# Native property clients mmap the exact property-area files. Cycle108 proves
-# sys.boot_completed is exported3_system_prop on the supported OEM firmware;
-# its property_contexts labels ro.kernel.qemu exported_default_prop. The latter
-# is read by both native emulator acceptance guards. Absent platform types
-# retain the policy builder's existing skip behavior.
-allow voboost_install exported3_system_prop:file { read open getattr map };
+# Install and uninstall both wait for Package Manager after a reboot.
+# The OEM property context for sys.boot_completed is exported3_system_prop.
+allow { voboost_install voboost_uninstall } exported3_system_prop:file { read open getattr map };
+# Native emulator acceptance reads ro.kernel.qemu.
 allow { voboost_install voboost } exported_default_prop:file { read open getattr map };
 
 # ---- Process management ----
 # The daemon needs to query process info (getpidcon, etc.) for safety checks.
 
 # ---- Self sockets and IPC (daemon runtime) ----
-# Root-owned QNX qconn client. Free 6.0.3 TCP/8000 resolves through
-# SECINITSID_PORT to `port` (no explicit portcon). The transport itself pins
-# 172.16.100.22:8000; no listener, proc_net, or general netdomain grant.
-allow voboost self:tcp_socket { create connect read write getopt setopt shutdown };
-allow voboost port:tcp_socket name_connect;
+# QNX TLS and qconn clients use fixed endpoints. Free 6.0.3 resolves both
+# TCP ports through SECINITSID_PORT to `port`. The kernel checks name_connect
+# with the socket's context after the type transition.
+type_transition voboost voboost:tcp_socket voboost_cluster_socket;
+allow voboost voboost_cluster_socket:tcp_socket { create connect read write getattr getopt setopt shutdown };
+allow voboost_cluster_socket port:tcp_socket name_connect;
+# Android TCP clients obtain a routing mark through this netd socket.
+allow voboost fwmarkd_socket:sock_file write;
+allow voboost netd:unix_stream_socket connectto;
+# fwmarkd receives the requesting process TCP socket over SCM_RIGHTS.
+allow netd voboost:fd use;
+allow netd voboost_cluster_socket:tcp_socket { read write getopt setopt };
+
 # Logging (logd socket), property service, and internal IPC.
 allow voboost self:unix_dgram_socket { create bind connect read write send_msg };
 allow voboost self:unix_stream_socket {
@@ -1442,6 +1471,13 @@ allow voboost default_prop:file { read open getattr map };
 allow voboost system_prop:file { read open getattr map };
 # ART and the fixed Java courier read these exported property areas during startup.
 allow voboost exported_dalvik_prop:file { read open getattr map };
+# The courier also reads the private ART configuration on Android 9.
+allow voboost dalvik_prop:file { read open getattr map };
+# Label ART's process-owned shared memory without granting access to generic tmpfs files.
+type voboost_tmpfs;
+typeattribute voboost_tmpfs file_type;
+type_transition voboost tmpfs:file voboost_tmpfs;
+allow voboost voboost_tmpfs:file { read write getattr map };
 allow voboost exported2_system_prop:file { read open getattr map };
 allow voboost vendor_prop:file { read open getattr };
 # Android 9 stores init.svc.voboost-resource-uninstall-resume in the
@@ -1548,9 +1584,17 @@ allow voboost domain:dir getattr;
 # No directory inventory, ptrace, writes or signals are granted to this domain.
 allow voboost servicemanager:dir search;
 allow voboost servicemanager:file { open read getattr };
-# OEM /private mounts may retain tmpfs on their root directory. Only traverse it
-# to the separately permitted OEM account and settings data; no tmpfs file access.
+# Traverse the mount and OEM directories to look up the fixed account path.
+# The OEM label is shared by several volumes; it grants no file reads.
 allow voboost tmpfs:dir search;
+allow voboost qg_data_file:dir { search getattr };
+# Canonicalizing the OEM settings database path reads metadata from its package directory.
+allow voboost system_app_data_file:dir { search getattr };
+# The prepared early-settings fixture provides dedicated labels. They are
+# optional and grant only traversal and a read-only SQLite transaction.
+allow voboost can_early_token_dir:dir { search getattr };
+allow voboost can_early_data_file:dir { search getattr };
+allow voboost can_early_data_file:file { read open getattr map lock };
 # OEM protocol 21 is classified as netlink_crypto_socket by SELinux.
 # This endpoint only receives kernel CAN feedback; it never sends netlink messages.
 # Receive-only capture sizes and reads back its kernel queue; no netlink send rights.
@@ -1725,6 +1769,8 @@ allow init vendor_overlay_file:dir { search read open write add_name remove_name
 allow init voboost_resource_overlay_file:file { read open getattr create write setattr rename unlink relabelfrom relabelto };
 allow { voboost voboost_restore voboost_uninstall } overlay_service:service_manager find;
 allow { voboost_restore voboost_uninstall } activity_service:service_manager find;
+# Restore reads only the active user's persisted locale through the Settings shell service.
+allow voboost_restore settings_service:service_manager find;
 allow init overlay_service:service_manager find;
 # PackageManager and target app asset loading read only this public owned resource.
 allow { system_server appdomain } voboost_resource_overlay_file:file { read open getattr map };

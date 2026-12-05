@@ -36,6 +36,8 @@
 #define VOBOOST_CONTEXT_INSTALL_ROOT "u:object_r:voboost_install_root_dir:s0"
 #define VOBOOST_PATH_INSTALL_TREE "/data/voboost/install/<tx>"
 #define VOBOOST_CONTEXT_INSTALL_TREE "u:object_r:voboost_install_staging_file:s0"
+#define VOBOOST_PATH_ICU_TREE "/data/voboost/run/icu"
+#define VOBOOST_CONTEXT_ICU_TREE "u:object_r:voboost_icu_file:s0"
 #define VOBOOST_PATH_RESTORE_PREPARE "/data/voboost/run/restore-prepare"
 #define VOBOOST_CONTEXT_RESTORE_PREPARE "u:object_r:voboost_recovery_file:s0"
 #define VOBOOST_PATH_RESTORE_PREPARE_JOURNAL "/data/voboost/run/restore-prepare/restore-journal.json"
