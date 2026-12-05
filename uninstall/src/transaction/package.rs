@@ -41,18 +41,18 @@ fn classify_package_path_output<'a>(
     Ok(PackagePathQuery::Present(path))
 }
 
-pub(super) fn installed_apk_signer(path: &Path) -> Result<([u8; 32], FileStamp), String> {
+pub(super) fn installed_apk_signer(path: &Path) -> Result<(Vec<u8>, FileStamp), String> {
     installed_apk_signer_with(path, || Ok(()))
 }
 
 pub(super) fn installed_apk_signer_with<BeforeRestat>(
     path: &Path,
     before_restat: BeforeRestat,
-) -> Result<([u8; 32], FileStamp), String>
+) -> Result<(Vec<u8>, FileStamp), String>
 where
     BeforeRestat: FnOnce() -> Result<(), String>,
 {
-    let file = open_regular_nofollow(path)?;
+    let file = open_installed_apk(path)?;
     let metadata = file
         .metadata()
         .map_err(|error| format!("stat installed APK: {error}"))?;
@@ -70,7 +70,7 @@ where
         ctime: before.ctime,
         ctime_nsec: before.ctime_nsec,
     };
-    let certificate = voboost_contract::apk::signer_sha256_v2_v3(&file, identity_stamp)
+    let certificate = voboost_contract::apk::signer_certificate_v2_v3(&file, identity_stamp)
         .map_err(|error| format!("verify installed APK v2/v3 signer: {error}"))?;
     before_restat()?;
     let after = FileStamp::from(
@@ -78,10 +78,74 @@ where
             .metadata()
             .map_err(|error| format!("restat installed APK: {error}"))?,
     );
-    if before != after {
+    let named = open_installed_apk(path)?
+        .metadata()
+        .map_err(|error| format!("stat named installed APK: {error}"))?;
+    if before != after || before != FileStamp::from(&named) {
         return Err("installed APK changed during signer verification".to_string());
     }
     Ok((certificate, before))
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_installed_apk(path: &Path) -> Result<File, String> {
+    open_regular_nofollow(path)
+}
+
+#[cfg(target_os = "android")]
+fn open_installed_apk(path: &Path) -> Result<File, String> {
+    let relative = path
+        .strip_prefix("/data/app")
+        .map_err(|_| "APK is outside /data/app")?;
+    let mut directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open("/data/app")
+        .map_err(|error| format!("open Android package directory: {error}"))?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        require_package_manager_owned(&directory)?;
+        let std::path::Component::Normal(name) = component else {
+            return Err("invalid installed package path component".into());
+        };
+        let name = std::ffi::CString::new(name.as_encoded_bytes())
+            .map_err(|_| "invalid installed package path")?;
+        let kind = if components.peek().is_some() {
+            libc::O_DIRECTORY
+        } else {
+            libc::O_NONBLOCK
+        };
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | kind,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "open Package Manager path: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        directory = unsafe { File::from_raw_fd(fd) };
+    }
+    require_package_manager_owned(&directory)?;
+    Ok(directory)
+}
+
+#[cfg(target_os = "android")]
+fn require_package_manager_owned(file: &File) -> Result<(), String> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("stat Package Manager path: {error}"))?;
+    if !matches!(metadata.uid(), 0 | 1000)
+        || metadata.mode() & 0o002 != 0
+        || (metadata.mode() & 0o020 != 0 && !matches!(metadata.gid(), 0 | 1000))
+    {
+        return Err("installed APK is not protected by Package Manager ownership".into());
+    }
+    Ok(())
 }
 
 fn bound_installed_package_path() -> Result<Option<String>, String> {
@@ -113,23 +177,6 @@ fn bound_installed_package_path() -> Result<Option<String>, String> {
             Err(format!("pm path spawn failed: {error}"))
         }
     }
-    .or_else(|pm_error| {
-        // The pm probe rides the servicemanager binder dialogue, which is
-        // unavailable in the voboost_uninstall domain on this OEM policy
-        // ("cmd: Can't find service: package"). The package authority check
-        // only needs the installed base APK's path — the same filesystem
-        // scan the install observes use delivers it without the package
-        // service, and the identity verification below rules out lookalikes.
-        voboost_shared::installed_apk::scan_base_apk_path()
-            .map(|path| {
-                super::diag(&format!("pm probe unavailable, scan resolved: {path}"));
-                Some(path)
-            })
-            .map_err(|scan_error| {
-                super::diag(&format!("scan failed: {scan_error}"));
-                format!("{pm_error}; scan: {scan_error}")
-            })
-    })
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -241,42 +288,29 @@ fn installed_package_version_code() -> Result<u64, String> {
     result
 }
 
-fn verify_package_authority() -> Result<Option<PackageAuthorityObservation>, String> {
+fn verify_package_authority(
+    expected: &[u8],
+) -> Result<Option<PackageAuthorityObservation>, String> {
     let Some(path) = bound_installed_package_path()? else {
         return Ok(None);
     };
     let (certificate, stamp) = installed_apk_signer(Path::new(&path))?;
-    let marker = std::str::from_utf8(&ANDROID_PACKAGE_CERT_MARKER)
-        .map_err(|_| "embedded Android certificate marker is not UTF-8".to_string())?;
-    let authority = marker
-        .strip_prefix("VOBOOST-ANDROID-CERT-SHA256:")
-        .ok_or_else(|| "embedded Android certificate marker prefix is invalid".to_string())?;
-    let mut expected = [0u8; 32];
-    if authority.len() != 64
-        || !authority
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return Err("embedded Android certificate marker is non-canonical".to_string());
-    }
-    for (index, byte) in expected.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&authority[index * 2..index * 2 + 2], 16)
-            .map_err(|_| "embedded Android certificate marker is invalid".to_string())?;
-    }
-    if expected != ANDROID_PACKAGE_CERT_SHA256 {
-        return Err("embedded Android certificate authorities disagree".to_string());
-    }
-    if certificate != expected {
-        return Err(
-            "installed ru.voboost signer is outside the embedded Android certificate authority"
-                .to_string(),
-        );
-    }
+    require_exact_certificate(&certificate, expected)?;
     Ok(Some(PackageAuthorityObservation {
         path,
         stamp,
         version_code: installed_package_version_code()?,
     }))
+}
+
+pub(super) fn require_exact_certificate(actual: &[u8], expected: &[u8]) -> Result<(), String> {
+    if actual != expected {
+        return Err(
+            "installed ru.voboost signer differs from the signed Android certificate authority"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn package_registered_globally() -> Result<bool, String> {
@@ -351,8 +385,8 @@ pub(super) fn package_uninstall_args(version_code: u64) -> [String; 4] {
     ]
 }
 
-pub(super) fn uninstall_package() -> Result<(), String> {
-    let Some(first) = verify_package_authority()? else {
+pub(super) fn uninstall_package(expected: &[u8]) -> Result<(), String> {
+    let Some(first) = verify_package_authority(expected)? else {
         return if package_registered_globally()? {
             Err(
                 "ru.voboost is registered outside the committed Android user 0 authority"
@@ -362,7 +396,7 @@ pub(super) fn uninstall_package() -> Result<(), String> {
             Ok(())
         };
     };
-    let Some(current) = verify_package_authority()? else {
+    let Some(current) = verify_package_authority(expected)? else {
         return Err("bound package disappeared immediately before uninstall".to_string());
     };
     if first != current {

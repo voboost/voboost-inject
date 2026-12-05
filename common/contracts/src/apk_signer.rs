@@ -111,6 +111,20 @@ pub fn signer_sha256_from_block_checked(
     block: &[u8],
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<[u8; 32]> {
+    let certificate = signer_certificate_from_block_checked(block, check)?;
+    let mut digest = Sha256::new();
+    for chunk in certificate.chunks(64 * 1024) {
+        check()?;
+        digest.update(chunk);
+    }
+    check()?;
+    Ok(digest.finalize().into())
+}
+
+pub fn signer_certificate_from_block_checked<'a>(
+    block: &'a [u8],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<&'a [u8]> {
     check()?;
     ensure!(
         block.len() >= 32
@@ -145,18 +159,16 @@ pub fn signer_sha256_from_block_checked(
         }
         pairs = &pairs[8 + size..];
     }
-    let certificate = accepted.ok_or_else(|| "no APK v2/v3 signer".to_string())?;
-    let mut digest = Sha256::new();
-    for chunk in certificate.chunks(64 * 1024) {
-        check()?;
-        digest.update(chunk);
-    }
     check()?;
-    Ok(digest.finalize().into())
+    accepted.ok_or_else(|| "no APK v2/v3 signer".to_string())
 }
 
 /// Inspect exact product-authenticated bytes without an OS filesystem dependency.
 pub fn signer_sha256_v2_v3_bytes(apk: &[u8]) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(signer_certificate_v2_v3_bytes(apk)?).into())
+}
+
+pub fn signer_certificate_v2_v3_bytes(apk: &[u8]) -> Result<&[u8]> {
     ensure!(
         (22..=1024 * 1024 * 1024).contains(&apk.len()),
         "APK bytes exceed bound"
@@ -192,7 +204,7 @@ pub fn signer_sha256_v2_v3_bytes(apk: &[u8]) -> Result<[u8; 32]> {
         total <= MAX_SIGNING_BLOCK && total <= central,
         "signing block exceeds bound"
     );
-    signer_sha256_from_block(&apk[central - total..central])
+    signer_certificate_from_block_checked(&apk[central - total..central], &mut || Ok(()))
 }
 
 #[cfg(test)]
@@ -384,12 +396,14 @@ mod tests {
             .unwrap(),
             expected
         );
-        assert!(signing_digest(&signing_block_with_v2_extension(
-            certificate,
-            V2_ID,
-            Some(b"unexpected")
-        ))
-        .is_err());
+        assert!(
+            signing_digest(&signing_block_with_v2_extension(
+                certificate,
+                V2_ID,
+                Some(b"unexpected")
+            ))
+            .is_err()
+        );
     }
 
     #[test]

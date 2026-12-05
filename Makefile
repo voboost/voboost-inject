@@ -1114,7 +1114,6 @@ build-uninstall:
 	@test -f "$(NATIVE_EXECUTABLE_PUBLIC_KEY_PEM)" || { echo "build-uninstall: NATIVE_EXECUTABLE_PUBLIC_KEY_PEM missing" >&2; exit 2; }
 	@test -f "$(RELEASE_CATALOG_PUBLIC_KEY_PEM)" || { echo "build-uninstall: RELEASE_CATALOG_PUBLIC_KEY_PEM missing" >&2; exit 2; }
 	@test -f "$(RESTORE_PUBLIC_KEY_PEM)" || { echo "build-uninstall: RESTORE_PUBLIC_KEY_PEM missing" >&2; exit 2; }
-	@printf '%s' "$(ANDROID_CERT_SHA256)" | grep -Eq '^[0-9a-f]{64}$$' || { echo "build-uninstall: ANDROID_CERT_SHA256 must be canonical lowercase SHA-256" >&2; exit 2; }
 	@echo "build-uninstall: building voboost-uninstall (Rust, aarch64-linux-android)"
 	# Discard only this target/package cache so prior release role keys can never
 	# survive into the new executable.
@@ -1123,7 +1122,6 @@ build-uninstall:
 		VOBOOST_NATIVE_EXECUTABLE_PUBLIC_KEY_PEM="$(abspath $(NATIVE_EXECUTABLE_PUBLIC_KEY_PEM))" \
 		VOBOOST_RELEASE_CATALOG_PUBLIC_KEY_PEM="$(abspath $(RELEASE_CATALOG_PUBLIC_KEY_PEM))" \
 		VOBOOST_RESTORE_PUBLIC_KEY_PEM="$(abspath $(RESTORE_PUBLIC_KEY_PEM))" \
-		VOBOOST_ANDROID_CERT_SHA256="$(ANDROID_CERT_SHA256)" \
 		RUSTFLAGS="$(RUST_ANDROID_FLAGS)" \
 		cargo ndk -t arm64-v8a -P 28 build --release
 	@echo "build-uninstall: done -> target/aarch64-linux-android/release/voboost-uninstall"

@@ -4,6 +4,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 pub mod agent_catalog;
+pub mod android_signer;
 pub mod apk_signer;
 pub mod catalog;
 pub mod cluster;

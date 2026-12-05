@@ -767,6 +767,21 @@ fn appended_signature_valid(data: &[u8]) -> bool {
     )
 }
 
+fn verified_uninstall_certificate<'a>(
+    data: &'a [u8],
+    public_key: &[u8; 32],
+) -> Result<&'a [u8], String> {
+    if !appended_signature_valid_with_key(
+        data,
+        public_key,
+        native_executable_signature::NativeExecutableRole::Uninstall,
+    ) {
+        return Err("bad appended signature".to_string());
+    }
+    let payload = &data[..data.len() - SIG_TRAILER_BYTES];
+    voboost_contract::domain_core::android_signer::certificate(payload)
+}
+
 fn detached_signature_valid(data: &[u8], signature: &[u8], public_key: &[u8; 32]) -> bool {
     use ed25519_dalek::{Signature, VerifyingKey};
     let Ok(key) = VerifyingKey::from_bytes(public_key) else {
@@ -2193,6 +2208,7 @@ trait UninstallActions {
 
 struct DeviceUninstallActions<'a> {
     self_bytes: &'a [u8],
+    expected_apk_certificate: &'a [u8],
     inventory: &'a Inventory,
     recovery: &'a RecoveryState,
     lease: &'a OperationLease,
@@ -2253,7 +2269,7 @@ impl UninstallActions for DeviceUninstallActions<'_> {
                         .map(|_| ())
                         .map_err(|error| error.to_string())
                 },
-                uninstall_package,
+                || uninstall_package(self.expected_apk_certificate),
                 |warning| diag(&format!("fail nonfatal cleanup: {warning}")),
             ),
             Phase::UninstallRuntimeRemove => cleanup_runtime(
@@ -2380,7 +2396,7 @@ fn acquire_uninstall_lease_with<T>(
     unreachable!("bounded lease acquisition always returns")
 }
 
-fn run_phase_machine(self_bytes: &[u8]) -> Result<(), String> {
+fn run_phase_machine(self_bytes: &[u8], expected_apk_certificate: &[u8]) -> Result<(), String> {
     let _runtime_exec_context = RUNTIME_EXEC_CONTEXT;
     if !path_entry_exists(Path::new(ZONE))? {
         return Err(
@@ -2447,6 +2463,7 @@ fn run_phase_machine(self_bytes: &[u8]) -> Result<(), String> {
         phase,
         &mut DeviceUninstallActions {
             self_bytes,
+            expected_apk_certificate,
             inventory: &inventory,
             recovery: &recovery_authority,
             lease: &lease,

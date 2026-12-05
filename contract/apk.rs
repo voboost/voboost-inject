@@ -116,6 +116,24 @@ pub fn signer_sha256_v2_v3_until(
     stamp: FileStamp,
     deadline: Instant,
 ) -> Result<[u8; 32]> {
+    let bytes = read_signing_block(file, stamp, deadline)?;
+    voboost_contract_core::apk_signer::signer_sha256_from_block_checked(&bytes, &mut || {
+        check_deadline(deadline).map_err(|error| error.to_string())
+    })
+    .map_err(anyhow::Error::msg)
+}
+
+pub fn signer_certificate_v2_v3(file: &File, stamp: FileStamp) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let bytes = read_signing_block(file, stamp, deadline)?;
+    voboost_contract_core::apk_signer::signer_certificate_from_block_checked(&bytes, &mut || {
+        check_deadline(deadline).map_err(|error| error.to_string())
+    })
+    .map(<[u8]>::to_vec)
+    .map_err(anyhow::Error::msg)
+}
+
+fn read_signing_block(file: &File, stamp: FileStamp, deadline: Instant) -> Result<Vec<u8>> {
     check_deadline(deadline)?;
     let central_directory = signing_block_offset(file, stamp.size, deadline)?;
     ensure!(central_directory >= 24, "signing footer missing");
@@ -127,11 +145,7 @@ pub fn signer_sha256_v2_v3_until(
         total <= MAX_SIGNING_BLOCK && total as u64 <= central_directory,
         "signing block exceeds bound"
     );
-    let bytes = read_exact_at(file, central_directory - total as u64, total, deadline)?;
-    voboost_contract_core::apk_signer::signer_sha256_from_block_checked(&bytes, &mut || {
-        check_deadline(deadline).map_err(|error| error.to_string())
-    })
-    .map_err(anyhow::Error::msg)
+    read_exact_at(file, central_directory - total as u64, total, deadline)
 }
 
 #[cfg(test)]

@@ -1690,24 +1690,70 @@ fn signing_block(certificate: &[u8], id: u32) -> Vec<u8> {
 }
 
 #[test]
+fn signed_android_certificate_requires_the_exact_uninstall_transcript() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use native_executable_signature::{transcript, NativeExecutableRole};
+    use voboost_contract::domain_core::android_signer;
+
+    let key = SigningKey::from_bytes(&[53; 32]);
+    let public = key.verifying_key().to_bytes();
+    let sign = |role, payload: &[u8]| {
+        let mut signed = payload.to_vec();
+        signed.extend_from_slice(SIG_MAGIC);
+        signed.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        signed.extend_from_slice(&key.sign(&transcript(role, payload).unwrap()).to_bytes());
+        signed
+    };
+    let role = NativeExecutableRole::Uninstall;
+    let elf = b"\x7fELF fixture";
+    let der = b"\x30\x03\x02\x01\x01";
+    let mut payload = elf.to_vec();
+    android_signer::append(&mut payload, der).unwrap();
+    let signed = sign(role, &payload);
+    assert_eq!(
+        verified_uninstall_certificate(&signed, &public).unwrap(),
+        der
+    );
+    let other_key = SigningKey::from_bytes(&[54; 32]).verifying_key().to_bytes();
+    assert!(verified_uninstall_certificate(&signed, &other_key).is_err());
+    let wrong_role = sign(NativeExecutableRole::Restore, &payload);
+    assert!(verified_uninstall_certificate(&wrong_role, &public).is_err());
+
+    let mut tampered = signed;
+    tampered[elf.len() + der.len() - 1] ^= 1;
+    assert_eq!(
+        verified_uninstall_certificate(&tampered, &public).unwrap_err(),
+        "bad appended signature"
+    );
+    tampered[elf.len() + der.len() - 1] ^= 1;
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(verified_uninstall_certificate(&tampered, &public).is_err());
+    assert!(verified_uninstall_certificate(&sign(role, elf), &public).is_err());
+    let length = elf.len() + der.len();
+    payload[length..length + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(verified_uninstall_certificate(&sign(role, &payload), &public).is_err());
+}
+
+#[test]
 fn apk_signer_binding_accepts_one_v2_or_v3_certificate_and_rejects_substitution() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("base.apk");
-    let certificate = b"bounded DER certificate fixture";
-    let expected: [u8; 32] = Sha256::digest(certificate).into();
+    let certificate = b"\x30\x03\x02\x01\x01";
     for id in [0x7109_871a, APK_SIGNATURE_SCHEME_V3_ID] {
         fs::write(&path, apk_file(&signing_block(certificate, id))).unwrap();
-        assert_eq!(installed_apk_signer(&path).unwrap().0, expected);
+        let (actual, _) = installed_apk_signer(&path).unwrap();
+        require_exact_certificate(&actual, certificate).unwrap();
     }
     fs::write(
         &path,
         apk_file(&signing_block(
-            b"different DER certificate fixture",
+            b"\x30\x03\x02\x01\x02",
             APK_SIGNATURE_SCHEME_V3_ID,
         )),
     )
     .unwrap();
-    assert_ne!(installed_apk_signer(&path).unwrap().0, expected);
+    let (actual, _) = installed_apk_signer(&path).unwrap();
+    assert!(require_exact_certificate(&actual, certificate).is_err());
     fs::write(&path, apk_file(&signing_block(certificate, 0x1234_5678))).unwrap();
     assert!(installed_apk_signer(&path).is_err());
 }
@@ -1801,13 +1847,12 @@ fn apk_file(block: &[u8]) -> Vec<u8> {
 
 #[test]
 fn installed_apk_signer_binds_eocd_footer_block_and_open_inode() {
-    let certificate = b"end-to-end DER fixture";
+    let certificate = b"\x30\x03\x02\x01\x01";
     let apk = apk_file(&signing_block(certificate, APK_SIGNATURE_SCHEME_V3_ID));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("base.apk");
     fs::write(&path, &apk).unwrap();
-    let expected: [u8; 32] = Sha256::digest(certificate).into();
-    assert_eq!(installed_apk_signer(&path).unwrap().0, expected);
+    assert_eq!(installed_apk_signer(&path).unwrap().0, certificate);
 
     let mut malformed = apk.clone();
     let end = malformed.len();
@@ -1833,6 +1878,28 @@ fn installed_apk_signer_binds_eocd_footer_block_and_open_inode() {
             .unwrap()
             .write_all(b"x")
             .unwrap();
+        Ok(())
+    })
+    .is_err());
+}
+
+#[test]
+fn installed_apk_signer_rejects_named_inode_replacement_and_symlinks() {
+    let apk = apk_file(&signing_block(
+        b"\x30\x03\x02\x01\x01",
+        APK_SIGNATURE_SCHEME_V3_ID,
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("base.apk");
+    let replacement = directory.path().join("replacement.apk");
+    fs::write(&path, &apk).unwrap();
+    fs::write(&replacement, &apk).unwrap();
+    let symlink = directory.path().join("symlink.apk");
+    std::os::unix::fs::symlink(&path, &symlink).unwrap();
+    assert!(installed_apk_signer(&symlink).is_err());
+    assert!(installed_apk_signer_with(&path, || {
+        fs::rename(&path, directory.path().join("original.apk")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
         Ok(())
     })
     .is_err());

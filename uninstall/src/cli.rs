@@ -3,9 +3,9 @@ use super::*;
 pub(crate) fn run() {
     let running = read_own_executable().unwrap_or_else(|error| fail("self.read", 1, error));
     let self_bytes = running.bytes.as_slice();
-    if !appended_signature_valid(self_bytes) {
-        fail("self.verify", 1, "bad appended signature".to_string());
-    }
+    let expected_apk_certificate =
+        verified_uninstall_certificate(self_bytes, &NATIVE_EXECUTABLE_PUBKEY)
+            .unwrap_or_else(|error| fail("self.verify", 1, error));
     let args = std::env::args().collect::<Vec<_>>();
     let uid = unsafe { libc::geteuid() };
     let cache_cleanup = args.as_slice().get(1).map(String::as_str)
@@ -142,5 +142,6 @@ pub(crate) fn run() {
         }
     }
     recover_pending_remounts().unwrap_or_else(|error| fail("remount.recover", 12, error));
-    run_phase_machine(self_bytes).unwrap_or_else(|error| fail("uninstall.phase", 10, error));
+    run_phase_machine(self_bytes, expected_apk_certificate)
+        .unwrap_or_else(|error| fail("uninstall.phase", 10, error));
 }

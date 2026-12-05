@@ -1,17 +1,9 @@
 #[path = "../../build_support/strict_ed25519_spki.rs"]
 mod build_key;
-#[path = "../../build_support/strict_hex32.rs"]
-mod strict_hex32;
 
 const PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
-
-#[test]
-fn build_cache_tracks_the_embedded_android_certificate_authority() {
-    let source = include_str!("../build.rs");
-    assert!(source.contains("cargo:rerun-if-env-changed=VOBOOST_ANDROID_CERT_SHA256"));
-}
 
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -111,12 +103,4 @@ fn rejects_noncanonical_base64_and_pem_spelling() {
     ] {
         assert!(build_key::extract_ed25519_pubkey_from_pem(malformed.as_bytes()).is_err());
     }
-}
-
-#[test]
-fn android_certificate_identity_requires_canonical_lowercase_hex() {
-    assert!(strict_hex32::parse_lower_hex32(&"ab".repeat(32)).is_ok());
-    assert!(strict_hex32::parse_lower_hex32(&"AB".repeat(32)).is_err());
-    assert!(strict_hex32::parse_lower_hex32(&"ab".repeat(31)).is_err());
-    assert!(strict_hex32::parse_lower_hex32(&format!("{}g0", "ab".repeat(31))).is_err());
 }

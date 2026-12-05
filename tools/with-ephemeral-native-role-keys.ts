@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,7 +21,6 @@ export function runWithEphemeralNativeRoleKeys(
     const directory = mkdtempSync(join(tmpdir(), "voboost-native-role-keys-"));
     const childEnvironment = { ...environment };
     try {
-        childEnvironment.ANDROID_CERT_SHA256 ??= randomBytes(32).toString("hex");
         for (const [fileRole, environmentRole] of ROLES) {
             const { privateKey, publicKey } = generateKeyPairSync("ed25519");
             const privatePath = join(directory, `${fileRole}-private.pem`);
