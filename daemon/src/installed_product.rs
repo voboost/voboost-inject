@@ -254,16 +254,13 @@ pub(crate) fn verify_installed_apk_identity_until(
         if remaining.is_zero() {
             return Err("installed APK observation deadline".into());
         }
-        let output = crate::fixed_process::output(
+        let version = apk_version_from_query(crate::fixed_process::output(
             "/system/bin/dumpsys",
             &["package", "ru.voboost"],
             remaining.min(Duration::from_secs(2)),
             1024 * 1024,
-        )?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err("installed APK version query failed".into());
-        }
-        if parse_package_version_code(&output.stdout)? != expected_version {
+        ))?;
+        if version != expected_version {
             return Err("installed APK versionCode differs".into());
         }
         if crate::installed_apk::observe_installed_apk_until(
@@ -321,6 +318,114 @@ pub(crate) fn verify_installed_apk_identity_until(
 
 #[cfg(any(target_os = "android", test))]
 use voboost_shared::installed_apk::parse_package_version_code;
+
+#[cfg(any(target_os = "android", test))]
+fn apk_version_from_query(
+    result: Result<crate::fixed_process::BoundedOutput, String>,
+) -> Result<u64, String> {
+    let (reason, output, error) = match result {
+        Ok(output) if !output.status.success() || !output.stderr.is_empty() => (
+            "process-rejected",
+            Some(output),
+            "installed APK version query failed".into(),
+        ),
+        Ok(output) => match parse_package_version_code(&output.stdout) {
+            Ok(version) => return Ok(version),
+            Err(error) => ("invalid-version-output", Some(output), error),
+        },
+        Err(error) => {
+            let reason = match error.as_str() {
+                "/system/bin/dumpsys timed out" | "fixed process output timed out" => {
+                    "runner-timeout"
+                }
+                "fixed process output exceeds its bound" => "runner-output-bound",
+                _ => "runner-error",
+            };
+            (reason, None, error)
+        }
+    };
+    use std::os::unix::process::ExitStatusExt;
+    let stamp = crate::agent_state::boot_elapsed_ms();
+    let number = |value: Option<i32>| value.map_or_else(|| "unavailable".into(), |n| n.to_string());
+    let stream = |select: fn(&crate::fixed_process::BoundedOutput) -> &[u8]| {
+        output.as_ref().map_or_else(
+            || "unavailable".into(),
+            |out| summarize_package_dump(select(out)),
+        )
+    };
+    crate::log::producer(crate::canonical_log::ProducerRecord {
+        level: crate::canonical_log::Level::Error,
+        component: "installed-product".into(),
+        message: "Installed APK version query failed".into(),
+        fields: [
+            ("reason".into(), reason.into()),
+            // The canonical envelope also binds the boot; keep it for stderr fallback.
+            (
+                "bootId".into(),
+                crate::operation_contract::current_boot_id()
+                    .unwrap_or_else(|_| "unavailable".into()),
+            ),
+            (
+                "bootElapsedMs".into(),
+                stamp.map_or_else(|| "unavailable".into(), |ms| ms.to_string()),
+            ),
+            (
+                "exitCode".into(),
+                number(output.as_ref().and_then(|out| out.status.code())),
+            ),
+            (
+                "signal".into(),
+                number(output.as_ref().and_then(|out| out.status.signal())),
+            ),
+            ("stdout".into(), stream(|out| &out.stdout)),
+            ("stderr".into(), stream(|out| &out.stderr)),
+        ]
+        .into(),
+    });
+    Err(error)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn summarize_package_dump(bytes: &[u8]) -> String {
+    use std::collections::BTreeSet;
+
+    // Package dumps can contain paths and other private metadata even on failure.
+    // Report only fixed markers and byte counts, never a subprocess text fragment.
+    let mut markers = BTreeSet::new();
+    for line in bytes.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii) {
+        let marker = match line {
+            b"" => continue,
+            b"Can't find service: package" => "Can't find service: package",
+            b"Error dumping service info: (Permission denied) package" => {
+                "package dump permission denied"
+            }
+            b"Error dumping service info: (Unknown error -32) package" => {
+                "package dump binder status -32"
+            }
+            b"Unable to get default service manager!" => "Unable to get default service manager!",
+            line if line.starts_with(b"*** SERVICE 'package' DUMP TIMEOUT (") => {
+                "package dump timeout"
+            }
+            line if line.starts_with(b"Permission Denial:") => {
+                "Permission Denial (details omitted)"
+            }
+            line if line.starts_with(b"Error dumping service info: (")
+                && line.ends_with(b") package") =>
+            {
+                "package dump error (details omitted)"
+            }
+            line if line.starts_with(b"versionCode=") => "versionCode field present",
+            _ => "unrecognized text omitted",
+        };
+        markers.insert(marker);
+    }
+    let mut summary = format!("{} bytes", bytes.len());
+    for marker in markers {
+        summary.push_str("; ");
+        summary.push_str(marker);
+    }
+    summary
+}
 
 // The runtime observation reader exists only on host builds (Android verifies
 // the installed APK through its own authority above); the struct stays
@@ -528,6 +633,109 @@ mod tests {
         fs::write(&victim, b"{}").unwrap();
         symlink(&victim, &manifest).unwrap();
         assert!(load_manifest_in(directory.path()).is_err());
+    }
+
+    #[test]
+    fn apk_version_query_failure_logs_bounded_separate_streams_without_private_text() {
+        use crate::canonical_log::{with_test_log, CanonicalLog, Level, Query};
+        use crate::fixed_process::BoundedOutput;
+        use std::os::unix::process::ExitStatusExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let logs = directory.path().join("logs");
+        let boot_before = crate::agent_state::boot_elapsed_ms().unwrap();
+        with_test_log(&logs, || {
+            let query = |status, stdout: Vec<u8>, stderr: &[u8]| {
+                apk_version_from_query(Ok(BoundedOutput {
+                    status: std::process::ExitStatus::from_raw(status),
+                    stdout,
+                    stderr: stderr.to_vec(),
+                }))
+            };
+            let mut stdout = b"codePath=/data/app/PRIVATE_PATH\nversionCode=42\n".to_vec();
+            stdout.resize(1024 * 1024, 0xff);
+            assert_eq!(
+                query(
+                    0,
+                    stdout,
+                    b"Can't find service: package\npassword=PRIVATE_PASSWORD\r\n\x1b"
+                )
+                .unwrap_err(),
+                "installed APK version query failed"
+            );
+            assert_eq!(
+                query(libc::SIGTERM, Vec::new(), b"").unwrap_err(),
+                "installed APK version query failed"
+            );
+            assert_eq!(
+                query(
+                    0,
+                    b"Permission Denial: uid=10000 arbitrary-private-text\n".to_vec(),
+                    b""
+                )
+                .unwrap_err(),
+                "package dump has no unique versionCode"
+            );
+            assert_eq!(
+                apk_version_from_query(Err("/system/bin/dumpsys timed out".into())).unwrap_err(),
+                "/system/bin/dumpsys timed out"
+            );
+            assert_eq!(query(0, b"versionCode=42\n".to_vec(), b"").unwrap(), 42);
+        });
+        let records = CanonicalLog::open_for_export(logs)
+            .unwrap()
+            .query(&Query {
+                after_sequence: 0,
+                limit: 10,
+                levels: vec![Level::Error],
+                kinds: vec![],
+                agent_ids: vec![],
+                search: None,
+                from_epoch_millis: 0,
+                to_epoch_millis: u64::MAX,
+            })
+            .unwrap()
+            .records;
+        let [missing, signaled, permission, timeout] = records.as_slice() else {
+            panic!(
+                "expected exactly four failure records, got {}",
+                records.len()
+            );
+        };
+        let boot_after = crate::agent_state::boot_elapsed_ms().unwrap();
+        let boot_id =
+            crate::operation_contract::current_boot_id().unwrap_or_else(|_| "unavailable".into());
+        for record in &records {
+            assert_eq!(record.component, "installed-product");
+            assert_eq!(record.fields["bootId"], boot_id);
+            let ms = record.fields["bootElapsedMs"].parse::<u64>().unwrap();
+            assert!((boot_before..=boot_after).contains(&ms));
+            let serialized = serde_json::to_string(record).unwrap();
+            assert!(serialized.len() < 1024);
+            for private in [
+                "PRIVATE_PATH",
+                "PRIVATE_PASSWORD",
+                "arbitrary-private-text",
+                "uid=10000",
+                "\\u001b",
+            ] {
+                assert!(!serialized.contains(private));
+            }
+        }
+        assert_eq!(missing.fields["exitCode"], "0");
+        assert_eq!(
+            missing.fields["stdout"],
+            "1048576 bytes; unrecognized text omitted; versionCode field present"
+        );
+        assert!(missing.fields["stderr"].contains("Can't find service: package"));
+        assert_eq!(signaled.fields["signal"], libc::SIGTERM.to_string());
+        assert_eq!(signaled.fields["exitCode"], "unavailable");
+        assert_eq!(permission.fields["reason"], "invalid-version-output");
+        assert!(permission.fields["stdout"].contains("Permission Denial (details omitted)"));
+        assert_eq!(permission.fields["stderr"], "0 bytes");
+        assert_eq!(timeout.fields["reason"], "runner-timeout");
+        assert_eq!(timeout.fields["stdout"], "unavailable");
+        assert_eq!(timeout.fields["stderr"], "unavailable");
     }
 
     #[test]
