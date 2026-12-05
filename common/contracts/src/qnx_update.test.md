@@ -1,0 +1,7 @@
+# Paired QNX release update
+
+Android authorizes a transition from the confirmed QNX release and catalog to the candidate release and catalog. The request and receipt bind the operation, fixed role, pair, authority epoch and challenge. QNX verifies the paired Android signature and both signed release identities before modifying installed state. Android verifies the paired QNX signature and exact request before consuming a receipt.
+
+An interrupted switch retains its authorized predecessor, candidate and boot. The same operation can finish after a lost acknowledgement. A committed receipt permits activation, while an active receipt requires a different boot and a new resident daemon observation. Removal stays blocked until the pending transition is resolved. Owned native files may change according to the signed candidate while the first OEM startup backup and the original supervisor configuration are preserved. After Android has verified the candidate and started the QNX transition, recovery only continues forward. Coordinated rollback after this point needs a separate signed transition.
+
+Host checks cover pair and signature substitution, release and catalog substitution, replay against another transaction, refusal to treat the pre-update boot as active, and a lost or replaced resident daemon. The native filesystem test exercises resumption before and after either rename and verifies the first startup backup byte for byte. An emulator run must still cover the full Android and QNX commit, loss of the active receipt and reboot recovery.

@@ -121,6 +121,18 @@ pub enum ArtifactRole {
     QnxResourceLedger,
 }
 
+impl ArtifactRole {
+    pub fn in_qnx_install(self) -> bool {
+        matches!(
+            self,
+            Self::QnxDaemon | Self::QnxInit | Self::QnxImplant | Self::QnxRuntime
+                | Self::QnxAgentModule | Self::QnxResourcePack | Self::QnxResourceLedger
+                | Self::AgentCatalog | Self::AgentCatalogSignature
+                | Self::RestoreAuthorization | Self::RestoreSignature
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Activation {

@@ -1657,6 +1657,23 @@ fn verify_uninstall_report(bytes: &[u8], provision: &Provision, request: &Reques
             .map_err(|_| "invalid QNX uninstall authority")?,
         request,
     )
+    .map(|_| ())
+}
+
+/// A native finalizer already handling the retained request must keep its
+/// Android owner and app courier until it publishes an outcome.
+pub(crate) fn cluster_uninstall_finalizer_active() -> bool {
+    UNINSTALL_WORKER
+        .get()
+        .and_then(|worker| worker.lock().ok())
+        .and_then(|worker| worker.job.as_ref().map(|job| !job.terminal))
+        .unwrap_or(false)
+}
+
+/// Advance the signed Cluster transaction before reading Android teardown
+/// inputs. A pending request stays live even if Android preparation fails.
+pub(crate) fn prepare_cluster_uninstall() -> Result<()> {
+    prepare_uninstall(None)
 }
 
 pub(crate) fn prepare_android_uninstall(

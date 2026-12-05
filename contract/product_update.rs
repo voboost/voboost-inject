@@ -1,21 +1,11 @@
 //! Canonical product-update WAL shared by the daemon and fixed recovery helper.
 
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
+use voboost_contract_core::product_update as update;
 
 use crate::status::{OtaCandidateHandle, MAX_STATUS_BYTES};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProductActivationClass {
-    PackageInstaller,
-    AgentGeneration,
-    NativeRuntime,
-    RestoreAuthority,
-    Init,
-    MetadataOnly,
-}
+pub use update::{is_generation_only_plan, ProductActivationClass};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -93,7 +83,26 @@ pub struct ProductUpdateJournal {
     pub policy_candidate_sha256: Option<String>,
 }
 
+pub const UNINSTALL_INVENTORY_MEMBERS: [(&str, &str, &str); 5] = [
+    ("system-artifacts.next", "", "system-artifacts.json"),
+    ("current-baseline.next", "", "current-baseline.json"),
+    ("policy.meta.next", "", "policy.meta.json"),
+    ("system-state.next", "", "system-state.json"),
+    ("voboost.rc.next", "system", "voboost.rc"),
+];
+
 impl ProductUpdateJournal {
+    /// Phases in which the restore service may publish prepared uninstall metadata.
+    pub fn may_publish_uninstall_inventory(&self) -> bool {
+        match self.phase {
+            ProductUpdatePhase::RestoreSwitched => self.apk_only,
+            ProductUpdatePhase::GenerationSwitched => self.generation_only && !self.apk_only,
+            ProductUpdatePhase::NativePostReboot => self.native_plan,
+            ProductUpdatePhase::SystemPostReboot => self.system_plan,
+            _ => false,
+        }
+    }
+
     pub fn new(candidate: &OtaCandidateHandle) -> Self {
         let activation_classes = activation_classes(candidate).unwrap_or_default();
         Self {
@@ -282,102 +291,24 @@ pub fn system_rollback_context(file: &str) -> Option<&'static str> {
     }
 }
 
-pub fn activation_classes(
-    candidate: &OtaCandidateHandle,
-) -> Result<Vec<ProductActivationClass>, String> {
-    if candidate.artifacts.is_empty() {
-        return Ok(vec![ProductActivationClass::MetadataOnly]);
-    }
-    let mut classes = BTreeSet::new();
-    for identity in &candidate.artifacts {
-        let (_, activation, _) = crate::release::classify(&identity.file)?;
-        classes.insert(match activation {
-            crate::release::Activation::PackageInstaller => {
-                ProductActivationClass::PackageInstaller
-            }
-            crate::release::Activation::AgentGeneration => ProductActivationClass::AgentGeneration,
-            crate::release::Activation::NativeRuntime => ProductActivationClass::NativeRuntime,
-            crate::release::Activation::RestoreAuthority => {
-                ProductActivationClass::RestoreAuthority
-            }
-            crate::release::Activation::Init => ProductActivationClass::Init,
-        });
-    }
-    Ok(classes.into_iter().collect())
+fn changed_files(candidate: &OtaCandidateHandle) -> Vec<&str> {
+    candidate.artifacts.iter().map(|artifact| artifact.file.as_str()).collect()
 }
 
-pub fn is_generation_only_plan(classes: &[ProductActivationClass]) -> bool {
-    classes.contains(&ProductActivationClass::AgentGeneration)
-        && classes.iter().all(|class| {
-            matches!(
-                class,
-                ProductActivationClass::AgentGeneration | ProductActivationClass::RestoreAuthority
-            )
-        })
+pub fn activation_classes(candidate: &OtaCandidateHandle) -> Result<Vec<ProductActivationClass>, String> {
+    update::activation_classes(&changed_files(candidate))
 }
 
-pub fn is_apk_only_plan(
-    candidate: &OtaCandidateHandle,
-    classes: &[ProductActivationClass],
-) -> bool {
-    classes.contains(&ProductActivationClass::PackageInstaller)
-        && classes.iter().all(|class| {
-            matches!(
-                class,
-                ProductActivationClass::PackageInstaller | ProductActivationClass::RestoreAuthority
-            )
-        })
-        && exact_restore_pair(candidate, true)
+pub fn is_apk_only_plan(candidate: &OtaCandidateHandle, classes: &[ProductActivationClass]) -> bool {
+    update::is_apk_only_plan(&changed_files(candidate), classes)
 }
 
 pub fn is_native_plan(candidate: &OtaCandidateHandle, classes: &[ProductActivationClass]) -> bool {
-    classes.contains(&ProductActivationClass::NativeRuntime)
-        && !classes.contains(&ProductActivationClass::Init)
-        && !candidate
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.file == "voboost-selinux")
-        && classes.iter().all(|class| {
-            matches!(
-                class,
-                ProductActivationClass::PackageInstaller
-                    | ProductActivationClass::AgentGeneration
-                    | ProductActivationClass::NativeRuntime
-                    | ProductActivationClass::RestoreAuthority
-            )
-        })
-        && exact_restore_pair(candidate, false)
+    update::is_native_plan(&changed_files(candidate), classes)
 }
 
 pub fn is_system_plan(candidate: &OtaCandidateHandle, classes: &[ProductActivationClass]) -> bool {
-    let changes_system = candidate
-        .artifacts
-        .iter()
-        .any(|artifact| matches!(artifact.file.as_str(), "voboost.rc" | "voboost-selinux"));
-    changes_system
-        && classes.iter().all(|class| {
-            matches!(
-                class,
-                ProductActivationClass::PackageInstaller
-                    | ProductActivationClass::AgentGeneration
-                    | ProductActivationClass::NativeRuntime
-                    | ProductActivationClass::RestoreAuthority
-                    | ProductActivationClass::Init
-            )
-        })
-        && exact_restore_pair(candidate, false)
-}
-
-fn exact_restore_pair(candidate: &OtaCandidateHandle, exact_three: bool) -> bool {
-    let files = candidate
-        .artifacts
-        .iter()
-        .map(|artifact| artifact.file.as_str())
-        .collect::<BTreeSet<_>>();
-    files.contains("restore.json")
-        && files.contains("restore.json.sig")
-        && (!exact_three
-            || files == BTreeSet::from(["voboost-app.apk", "restore.json", "restore.json.sig"]))
+    update::is_system_plan(&changed_files(candidate), classes)
 }
 
 fn canonical_sha256(value: &str) -> bool {
