@@ -1,14 +1,23 @@
 //! Source-bound OEM commands; only native controllers may enqueue work.
 use super::{invalid, Store};
+use crate::native::probe::Cadence;
 use crate::native::Host;
 use crate::native_api::{Command, Failure, Lease, Transmission, Wait};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::time::{Duration, Instant};
+use voboost_contract::runtime_log::{Level, Record, Source};
 use voboost_contract::runtime_owner::{
     NativeCommandEnvelope, NativeCommandIdentity, NativeCommandPhase, NativeCommandStatus,
-    NativeTransportReceipt, Outcome, SCHEMA,
+    NativeTransportReceipt, NativeVehicleObservation, Outcome, SCHEMA,
 };
+
+/// P9: the first rejected observations that pass at once.
+const OBSERVATION_REJECTIONS: usize = 3;
+/// P9: rejected observations then wait this long between records.
+const OBSERVATION_REJECTION_INTERVAL: Duration = Duration::from_secs(5);
+/// P9: a changed accepted observation is never recorded sooner than this.
+const OBSERVATION_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct Queue {
@@ -17,6 +26,16 @@ pub(super) struct Queue {
     jobs: BTreeMap<String, Job>,
     observations: BTreeMap<String, VehicleObservation>,
     completed: BTreeMap<String, VecDeque<Completion>>,
+    /// P8: the last transport identity recorded per source.
+    recorded_transports: BTreeMap<String, (i32, u64, bool)>,
+    /// P9: admission of the observation records.
+    observation_records: ObservationRecords,
+}
+
+#[derive(Default)]
+struct ObservationRecords {
+    accepted: Cadence<(i32, String, i32)>,
+    rejected: Cadence<()>,
 }
 struct Completion {
     identity: NativeCommandIdentity,
@@ -274,6 +293,14 @@ impl Store {
             }
         }
         if granted || !available {
+            // P8: a changed transport identity is a fact; a repeated one is not.
+            let identity = (pid, epoch, granted);
+            if self.command_queue.recorded_transports.get(source) != Some(&identity) {
+                self.command_queue
+                    .recorded_transports
+                    .insert(source.into(), identity);
+                self.record_transport(source, pid, epoch, granted);
+            }
             self.command_queue.transports.insert(
                 source.into(),
                 Transport {
@@ -318,10 +345,10 @@ impl Store {
         observation: voboost_contract::runtime_owner::NativeVehicleObservation,
         now: u64,
     ) -> io::Result<Outcome> {
+        let age = now.checked_sub(observation.sampled_boot_ms);
+        let stale = age.is_none_or(|age| age > 2000);
         if !observation.valid()
-            || !now
-                .checked_sub(observation.sampled_boot_ms)
-                .is_some_and(|age| age <= 2000)
+            || stale
             || !crate::native::CODECS.iter().any(|codec| {
                 codec.id == source
                     && codec
@@ -330,18 +357,54 @@ impl Store {
                         .any(|command| command.state == observation.state)
             })
         {
+            // P9: the reason stays internal; the wire error keeps its one text.
+            let reason = if !observation.valid() {
+                "invalid"
+            } else if stale {
+                "stale"
+            } else {
+                "unknown-state"
+            };
+            self.record_observation_rejected(reason, &observation, now);
             return Err(invalid("OEM vehicle observation differs or is stale"));
         }
-        self.touch_transport(source, pid, epoch)?;
+        if let Err(error) = self.touch_transport(source, pid, epoch) {
+            self.record_observation_rejected("transport", &observation, now);
+            return Err(error);
+        }
         self.command_queue.observations.insert(
             source.into(),
             VehicleObservation {
                 pid,
                 epoch,
-                observation,
+                observation: observation.clone(),
                 received: Instant::now(),
             },
         );
+        // P9: the first accepted observation, then only a changed one, spaced.
+        if self.command_queue.observation_records.accepted.on_change(
+            Instant::now(),
+            (
+                observation.acc,
+                observation.state.clone(),
+                observation.value,
+            ),
+            OBSERVATION_INTERVAL,
+            usize::MAX,
+        ) {
+            self.write_native_record(
+                Level::Info,
+                "native vehicle observation accepted",
+                vec![
+                    ("agent", source.into()),
+                    ("acc", observation.acc.to_string()),
+                    ("state", observation.state.clone()),
+                    ("value", observation.value.to_string()),
+                    ("sampledBootMs", observation.sampled_boot_ms.to_string()),
+                    ("ageMs", age.unwrap_or_default().to_string()),
+                ],
+            );
+        }
         Ok(Outcome::NativeVehicleObserved {
             source: source.into(),
             boot_id: self
@@ -349,6 +412,69 @@ impl Store {
                 .clone()
                 .ok_or_else(|| invalid("native boot unavailable"))?,
         })
+    }
+
+    /// P9: a rejected observation; the first few at once, then at most once per five seconds.
+    fn record_observation_rejected(
+        &mut self,
+        reason: &'static str,
+        observation: &NativeVehicleObservation,
+        now: u64,
+    ) {
+        if !self.command_queue.observation_records.rejected.burst(
+            Instant::now(),
+            OBSERVATION_REJECTIONS,
+            OBSERVATION_REJECTION_INTERVAL,
+        ) {
+            return;
+        }
+        self.write_native_record(
+            Level::Debug,
+            "native vehicle observation rejected",
+            vec![
+                ("reason", reason.into()),
+                ("acc", observation.acc.to_string()),
+                ("value", observation.value.to_string()),
+                (
+                    "ageMs",
+                    now.saturating_sub(observation.sampled_boot_ms).to_string(),
+                ),
+            ],
+        );
+    }
+
+    /// P8: the implant registered a transport for a source.
+    fn record_transport(&mut self, source: &str, pid: i32, epoch: u64, available: bool) {
+        let mut fields = vec![
+            ("agent", source.to_string()),
+            ("pid", pid.to_string()),
+            ("endpointEpoch", epoch.to_string()),
+            ("available", available.to_string()),
+        ];
+        if let Ok(nanos) = crate::startup::boot_ns() {
+            fields.push(("bootNs", nanos.to_string()));
+        }
+        self.write_native_record(Level::Info, "native command transport registered", fields);
+    }
+
+    /// One diagnostic record of the native command transport, never an ECU acknowledgement.
+    fn write_native_record(&mut self, level: Level, message: &str, fields: Vec<(&str, String)>) {
+        let mut fields: std::collections::HashMap<String, String> = fields
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        if let Ok(time) = crate::startup::boot_ms() {
+            fields.insert("observedBootMs".into(), time.to_string());
+        }
+        let _ = self.write_log(
+            Source::daemon(),
+            Record {
+                level,
+                component: "native".into(),
+                message: message.into(),
+                fields,
+            },
+        );
     }
 
     pub(super) fn vehicle_observation(
@@ -752,6 +878,217 @@ mod tests {
             .register_transport(codec.id, endpoint_pid(), 1, true)
             .unwrap();
         (root, store, codec.id, lease, codec.commands[0])
+    }
+
+    /// The command fixture with the real owner log attached.
+    fn logged() -> (tempfile::TempDir, Store, &'static str, Lease, Command) {
+        let (root, store, source, lease, command) = fixture();
+        let logs = root.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let logger = crate::log::Log::create(
+            &logs,
+            "11111111-1111-4111-8111-111111111111",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+        let store = store.with_logger(logger).unwrap();
+        (root, store, source, lease, command)
+    }
+
+    /// Every debug-tier record with `message`, as (level, fields).
+    fn records(root: &tempfile::TempDir, message: &str) -> Vec<(String, BTreeMap<String, String>)> {
+        std::fs::read_to_string(
+            root.path()
+                .join("logs")
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .join("debug-00000000000000000000.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["message"] == message)
+        .map(|event| {
+            let level = event["level"].as_str().unwrap().to_string();
+            let fields = event["fields"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_string()))
+                .collect();
+            (level, fields)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn transport_registration_records_each_transport_identity_once() {
+        // P8: a repeated registration is silent; a changed pid, epoch or availability is one Info fact.
+        // The fixture's own registration preceded the log, so epoch 5 is the first identity.
+        let (root, mut store, source, _, _) = logged();
+        let pid = endpoint_pid();
+        for _ in 0..1000 {
+            store.register_transport(source, pid, 5, true).unwrap();
+        }
+        store.register_transport(source, pid, 5, false).unwrap();
+        store.register_transport(source, pid, 6, false).unwrap();
+        store.register_transport(source, pid + 1, 6, false).unwrap();
+        store.register_transport(source, pid + 1, 6, false).unwrap();
+        let recorded = records(&root, "native command transport registered");
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|(level, fields)| {
+                    assert_eq!(level, "info");
+                    assert_eq!(fields["agent"], source);
+                    if cfg!(any(target_os = "android", target_os = "linux")) {
+                        assert!(fields["observedBootMs"].parse::<u64>().is_ok());
+                    }
+                    (
+                        fields["pid"].parse::<i32>().unwrap(),
+                        fields["endpointEpoch"].parse::<u64>().unwrap(),
+                        fields["available"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (pid, 5, "true".into()),
+                (pid, 5, "false".into()),
+                (pid, 6, "false".into()),
+                (pid + 1, 6, "false".into()),
+            ]
+        );
+        let nanoseconds = cfg!(any(target_os = "android", target_os = "linux"));
+        assert!(recorded
+            .iter()
+            .all(|(_, fields)| fields.contains_key("bootNs") == nanoseconds));
+    }
+
+    #[test]
+    fn accepted_observations_record_the_first_and_each_changed_value_only() {
+        // P9: a thousand identical observations are one Info record; a changed value
+        // is the next one, never inside the interval.
+        let (root, mut store, source, _, command) = logged();
+        let observe = |store: &mut Store, now: u64, value: i32| {
+            store
+                .observe_vehicle_at(
+                    source,
+                    endpoint_pid(),
+                    1,
+                    NativeVehicleObservation {
+                        acc: 2,
+                        state: command.state.into(),
+                        value,
+                        sampled_boot_ms: now,
+                    },
+                    now,
+                )
+                .is_ok()
+        };
+        assert!(observe(&mut store, 10_000, 2));
+        for _ in 0..1000 {
+            assert!(observe(&mut store, 10_000, 2));
+        }
+        assert!(observe(&mut store, 10_001, 5));
+        store.command_queue.observation_records.accepted.elapsed();
+        assert!(observe(&mut store, 10_002, 5));
+        for _ in 0..1000 {
+            store.command_queue.observation_records.accepted.elapsed();
+            assert!(observe(&mut store, 10_003, 5));
+        }
+        let recorded = records(&root, "native vehicle observation accepted");
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|(level, fields)| {
+                    assert_eq!(level, "info");
+                    assert_eq!(fields["acc"], "2");
+                    assert_eq!(fields["state"], command.state);
+                    assert_eq!(fields["ageMs"], "0");
+                    fields["value"].clone()
+                })
+                .collect::<Vec<_>>(),
+            ["2", "5"]
+        );
+        assert!(records(&root, "native vehicle observation rejected").is_empty());
+    }
+
+    #[test]
+    fn rejected_observations_record_three_at_once_then_one_per_interval() {
+        // P9: the first refusals pass at once; a stream of them then waits five seconds.
+        let (root, mut store, source, _, command) = logged();
+        let submit = |store: &mut Store, acc: i32, state: &str, sampled: u64, now: u64| {
+            store
+                .observe_vehicle_at(
+                    source,
+                    endpoint_pid(),
+                    1,
+                    NativeVehicleObservation {
+                        acc,
+                        state: state.into(),
+                        value: 2,
+                        sampled_boot_ms: sampled,
+                    },
+                    now,
+                )
+                .is_err()
+        };
+        let reasons = |root: &tempfile::TempDir| {
+            records(root, "native vehicle observation rejected")
+                .iter()
+                .map(|(level, fields)| {
+                    assert_eq!(level, "debug");
+                    fields["reason"].clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..1000 {
+            assert!(submit(&mut store, 2, command.state, 5000, 10_000));
+        }
+        assert_eq!(reasons(&root), ["stale", "stale", "stale"]);
+        for _ in 0..1000 {
+            assert!(submit(&mut store, 9, command.state, 10_000, 10_000));
+        }
+        assert_eq!(reasons(&root).len(), 3, "inside the interval");
+        store.command_queue.observation_records.rejected.elapsed();
+        assert!(submit(&mut store, 9, command.state, 10_000, 10_000));
+        assert_eq!(reasons(&root).len(), 4);
+        assert_eq!(reasons(&root)[3], "invalid");
+        assert!(records(&root, "native vehicle observation accepted").is_empty());
+        // A valid observation from an unregistered endpoint is refused as well.
+        store
+            .register_transport(source, endpoint_pid(), 1, false)
+            .unwrap();
+        assert!(store
+            .observe_vehicle_at(
+                source,
+                endpoint_pid(),
+                7,
+                NativeVehicleObservation {
+                    acc: 2,
+                    state: command.state.into(),
+                    value: 2,
+                    sampled_boot_ms: 10_000,
+                },
+                10_000,
+            )
+            .is_err());
+        store.command_queue.observation_records.rejected.elapsed();
+        assert!(store
+            .observe_vehicle_at(
+                source,
+                endpoint_pid(),
+                7,
+                NativeVehicleObservation {
+                    acc: 2,
+                    state: command.state.into(),
+                    value: 2,
+                    sampled_boot_ms: 10_000,
+                },
+                10_000,
+            )
+            .is_err());
+        assert_eq!(reasons(&root)[4], "transport");
     }
     #[test]
     fn current_vehicle_observation_requires_the_live_registered_endpoint_and_fresh_clock() {

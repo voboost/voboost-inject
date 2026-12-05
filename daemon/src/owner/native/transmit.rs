@@ -1,5 +1,5 @@
 //! One bounded queue; kernel I/O never runs on the storage owner's poll thread.
-use super::Admission;
+use super::{Admission, Event};
 use crate::native_api::{Command as SemanticCommand, Failure, Lease, Transmission, Wait};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +52,11 @@ impl Request {
     }
 }
 enum Reply {
-    Ready(io::Result<()>),
+    /// The open attempt of this worker; reported once (P7).
+    Ready {
+        result: io::Result<()>,
+        open_ms: u64,
+    },
     Completed {
         result: Result<Transmission, Failure>,
         reason: Option<(String, bool)>,
@@ -74,6 +78,7 @@ pub(super) struct Sender {
     error: Option<(String, bool)>,
     late: bool,
     retry_at: std::time::Instant,
+    opened: Option<Event>,
 }
 impl Sender {
     pub(super) fn start() -> io::Result<Self> {
@@ -85,14 +90,22 @@ impl Sender {
         let worker = std::thread::Builder::new()
             .name("voboost-can".into())
             .spawn(move || {
+                let started = std::time::Instant::now();
                 let mut driver = match open() {
                     Ok(driver) => driver,
                     Err(error) => {
-                        let _ = send.send(Reply::Ready(Err(error)));
+                        let _ = send.send(Reply::Ready {
+                            result: Err(error),
+                            open_ms: elapsed_ms(started),
+                        });
                         return;
                     }
                 };
-                if send.send(Reply::Ready(Ok(()))).is_err() {
+                let ready = Reply::Ready {
+                    result: Ok(()),
+                    open_ms: elapsed_ms(started),
+                };
+                if send.send(ready).is_err() {
                     return;
                 }
                 while let Ok(request) = receive.recv() {
@@ -148,18 +161,24 @@ impl Sender {
             error: None,
             late: false,
             retry_at: std::time::Instant::now(),
+            opened: None,
         })
     }
     pub(super) fn poll(&mut self) -> Option<&'static str> {
         let mut drained = None;
         loop {
             match self.replies.try_recv() {
-                Ok(Reply::Ready(result)) => {
+                Ok(Reply::Ready { result, open_ms }) => {
                     self.ready = result.is_ok();
                     self.failed = result.is_err();
-                    self.error = result.err().map(|error| {
-                        let expected = super::inputs::transient(&error);
+                    self.error = result.as_ref().err().map(|error| {
+                        let expected = super::inputs::transient(error);
                         (error.to_string(), expected)
+                    });
+                    self.opened = Some(Event::TransmitterOpened {
+                        ok: result.is_ok(),
+                        reason: result.err().map(|error| error.to_string()),
+                        open_ms,
                     });
                 }
                 Ok(Reply::Completed {
@@ -203,6 +222,10 @@ impl Sender {
     }
     pub(super) fn error(&self) -> Option<&(String, bool)> {
         self.error.as_ref()
+    }
+    /// P7: the open attempt of this worker, reported by the first poll that sees it.
+    pub(super) fn take_opened(&mut self) -> Option<Event> {
+        self.opened.take()
     }
     pub(super) fn ready(&self) -> bool {
         self.ready && !self.failed && self.requests.is_some()
@@ -338,6 +361,9 @@ trait Driver: Send + 'static {
     }
     fn send(&mut self, frame: [u8; 10]) -> io::Result<()>;
 }
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 struct Device(std::fs::File);
 impl Device {
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -366,7 +392,7 @@ impl Device {
 }
 impl Driver for Device {
     fn bootstrap_ready(&self) -> io::Result<bool> {
-        super::inputs::bootstrap_ready()
+        super::inputs::service_absent(super::inputs::bootstrap_ready())
     }
     fn send(&mut self, mut frame: [u8; 10]) -> io::Result<()> {
         use std::os::fd::AsRawFd;
@@ -446,6 +472,44 @@ mod tests {
         until(&mut sender, Sender::ready);
         (sender, frames, release)
     }
+    #[test]
+    fn the_open_attempt_is_reported_once_with_its_outcome() {
+        // P7: a successful open is a fact even though nothing failed.
+        let calls = Arc::new(AtomicU64::new(0));
+        let driver_calls = calls.clone();
+        let mut sender = Sender::spawn(move || Ok(Count(driver_calls))).unwrap();
+        until(&mut sender, Sender::ready);
+        assert!(matches!(
+            sender.take_opened(),
+            Some(Event::TransmitterOpened {
+                ok: true,
+                reason: None,
+                ..
+            })
+        ));
+        for _ in 0..10 {
+            let _ = sender.poll();
+        }
+        assert!(sender.take_opened().is_none());
+        assert!(!sender.error().is_some());
+
+        let mut sender = Sender::spawn(|| -> io::Result<Count> {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        })
+        .unwrap();
+        until(&mut sender, |sender| sender.failed);
+        let opened = sender.take_opened().unwrap();
+        assert!(matches!(
+            opened,
+            Event::TransmitterOpened {
+                ok: false,
+                reason: Some(reason),
+                ..
+            } if reason.contains("os error 13")
+        ));
+        assert!(sender.take_opened().is_none());
+    }
+
     #[test]
     fn unavailable_bootstrap_waits_then_recovers_without_replaying_old_work() {
         struct Preparing {

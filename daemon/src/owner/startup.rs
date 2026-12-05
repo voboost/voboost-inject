@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub(super) fn boot_ms() -> io::Result<u64> {
+fn boot_clock() -> io::Result<(u64, u64)> {
     let mut time: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
         return Err(io::Error::last_os_error());
@@ -13,14 +13,38 @@ pub(super) fn boot_ms() -> io::Result<u64> {
     if nanos >= 1_000_000_000 {
         return Err(io::Error::other("invalid boot clock nanoseconds"));
     }
+    Ok((seconds, nanos))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(super) fn boot_ms() -> io::Result<u64> {
+    let (seconds, nanos) = boot_clock()?;
     seconds
         .checked_mul(1000)
         .and_then(|ms| ms.checked_add(nanos / 1_000_000))
         .ok_or_else(|| io::Error::other("boot clock exceeds bound"))
 }
 
+/// The same kernel boot clock as [`boot_ms`], without millisecond truncation.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(super) fn boot_ns() -> io::Result<u64> {
+    let (seconds, nanos) = boot_clock()?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nanos))
+        .ok_or_else(|| io::Error::other("boot clock exceeds bound"))
+}
+
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 pub(super) fn boot_ms() -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "kernel boot clock unavailable",
+    ))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub(super) fn boot_ns() -> io::Result<u64> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "kernel boot clock unavailable",
@@ -123,5 +147,22 @@ mod tests {
     #[test]
     fn stopping_before_data_wait_does_not_open_persistent_files() {
         assert!(!wait_data(|| true).unwrap());
+    }
+    #[test]
+    fn boot_nanoseconds_share_the_boottime_clock_with_milliseconds() {
+        match (boot_ns(), boot_ms()) {
+            (Ok(nanos), Ok(millis)) => {
+                let truncated = nanos / 1_000_000;
+                assert!(
+                    truncated <= millis && millis - truncated < 1_000,
+                    "{nanos} ns is not the clock of {millis} ms"
+                );
+            }
+            (Err(nanos), Err(millis)) => {
+                assert_eq!(nanos.kind(), io::ErrorKind::Unsupported);
+                assert_eq!(millis.kind(), io::ErrorKind::Unsupported);
+            }
+            other => panic!("boot clock domains disagree: {other:?}"),
+        }
     }
 }

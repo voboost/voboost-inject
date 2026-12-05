@@ -259,85 +259,7 @@ fn run() -> stdio::Result<()> {
                 let _ = store.write_native_can_log(capture.records(sequence, epoch));
                 continue;
             }
-            let level = if matches!(
-                &event,
-                native::Event::Controller { result: Err(_), .. }
-                    | native::Event::InputsUnavailable {
-                        expected: false,
-                        ..
-                    }
-                    | native::Event::TransmitterUnavailable {
-                        expected: false,
-                        ..
-                    }
-                    | native::Event::CapabilityUnavailable { .. }
-                    | native::Event::ReceiverUnavailable {
-                        expected: false,
-                        ..
-                    }
-            ) {
-                log::Level::Error
-            } else {
-                log::Level::Debug
-            };
-            let (message, mut fields) = match event {
-                native::Event::Datagram { .. } => unreachable!("raw receive handled above"),
-                native::Event::InputsUnavailable { reason, .. } => (
-                    "native OEM inputs unavailable",
-                    BTreeMap::from([("reason".into(), reason)]),
-                ),
-                native::Event::TransmitterUnavailable { reason, .. } => (
-                    "native CAN transmitter unavailable",
-                    BTreeMap::from([("reason".into(), reason)]),
-                ),
-                native::Event::CapabilityUnavailable { source, reason } => (
-                    "native agent capability unavailable",
-                    BTreeMap::from([("agent".into(), source.into()), ("reason".into(), reason)]),
-                ),
-
-                native::Event::Controller { source, result } => (
-                    "native controller state changed",
-                    BTreeMap::from([
-                        ("agent".into(), source.into()),
-                        ("result".into(), format!("{result:?}")),
-                    ]),
-                ),
-                native::Event::ReceiverSubscribed => {
-                    ("native CAN receiver subscribed", BTreeMap::new())
-                }
-                native::Event::ReceiverAvailable => {
-                    ("native CAN receiver available", BTreeMap::new())
-                }
-                native::Event::ReceiverUnavailable { reason, .. } => (
-                    "native CAN receiver unavailable",
-                    BTreeMap::from([("reason".into(), reason)]),
-                ),
-                native::Event::Sample { source, key, value } => (
-                    "native CAN sample received",
-                    BTreeMap::from([
-                        ("agent".into(), source.into()),
-                        ("signal".into(), key.into()),
-                        ("value".into(), value.to_string()),
-                    ]),
-                ),
-            };
-            match startup::boot_ms() {
-                Ok(observed) => {
-                    fields.insert("observedBootMs".into(), observed.to_string());
-                }
-                Err(error) => {
-                    fields.insert("observationClockUnavailable".into(), error.to_string());
-                }
-            }
-            let _ = store.write_log(
-                log::Source::daemon(),
-                voboost_contract::runtime_log::Record {
-                    level,
-                    component: "native".into(),
-                    message: message.into(),
-                    fields: fields.into_iter().collect(),
-                },
-            );
+            write_native_event(&mut store, event);
         }
         if Instant::now() >= maintenance_at {
             let result = store.maintain_logs();
@@ -393,6 +315,222 @@ fn run() -> stdio::Result<()> {
         },
     )?;
     Ok(())
+}
+
+/// One canonical record per native event. One-time facts are Info so they survive
+/// an incomplete debug collection; rate-limited detail stays Debug.
+fn write_native_event(store: &mut server::Store, event: native::Event) {
+    use native::Event;
+    let level = match &event {
+        Event::Controller { result: Err(_), .. }
+        | Event::InputsUnavailable {
+            expected: false, ..
+        }
+        | Event::TransmitterUnavailable {
+            expected: false, ..
+        }
+        | Event::CapabilityUnavailable { .. }
+        | Event::ReceiverUnavailable {
+            expected: false, ..
+        }
+        | Event::ScanFailed { .. } => log::Level::Error,
+        Event::Controller { .. }
+        | Event::PowerFrame { edge: true, .. }
+        | Event::PowerObserved { .. }
+        | Event::Late { .. }
+        | Event::ServiceSeen { .. }
+        | Event::TransmitterOpened { .. } => log::Level::Info,
+        _ => log::Level::Debug,
+    };
+    // Nanoseconds resolve the first observations only; existing records keep milliseconds.
+    let nanoseconds = matches!(
+        &event,
+        Event::PowerFrame { .. } | Event::Late { .. } | Event::ServiceSeen { .. }
+    );
+    let (message, mut fields) = match event {
+        Event::Datagram { .. } => unreachable!("raw receive handled by the loop"),
+        Event::InputsUnavailable { reason, .. } => (
+            "native OEM inputs unavailable",
+            BTreeMap::from([("reason".into(), reason)]),
+        ),
+        Event::TransmitterUnavailable { reason, .. } => (
+            "native CAN transmitter unavailable",
+            BTreeMap::from([("reason".into(), reason)]),
+        ),
+        Event::CapabilityUnavailable { source, reason } => (
+            "native agent capability unavailable",
+            BTreeMap::from([("agent".into(), source.into()), ("reason".into(), reason)]),
+        ),
+
+        Event::Controller {
+            source,
+            result,
+            epoch,
+            power,
+            late,
+            transport,
+        } => (
+            "native controller state changed",
+            BTreeMap::from([
+                ("agent".into(), source.into()),
+                ("result".into(), format!("{result:?}")),
+                (
+                    "epoch".into(),
+                    epoch.map_or("none".into(), |epoch| epoch.to_string()),
+                ),
+                (
+                    "power".into(),
+                    power.map_or("unknown".into(), |on| on.to_string()),
+                ),
+                ("late".into(), late.to_string()),
+                ("transport".into(), transport.to_string()),
+            ]),
+        ),
+        Event::ReceiverSubscribed => ("native CAN receiver subscribed", BTreeMap::new()),
+        Event::ReceiverAvailable => ("native CAN receiver available", BTreeMap::new()),
+        Event::ReceiverUnavailable { reason, .. } => (
+            "native CAN receiver unavailable",
+            BTreeMap::from([("reason".into(), reason)]),
+        ),
+        Event::Sample { source, key, value } => (
+            "native CAN sample received",
+            BTreeMap::from([
+                ("agent".into(), source.into()),
+                ("signal".into(), key.into()),
+                ("value".into(), value.to_string()),
+            ]),
+        ),
+        Event::PowerFrame {
+            edge,
+            on,
+            activated,
+            frame_hex,
+            receive_boot_ms,
+        } => (
+            "native CAN power frame",
+            BTreeMap::from([
+                ("edge".into(), edge.to_string()),
+                ("on".into(), on.to_string()),
+                ("activated".into(), activated.to_string()),
+                ("frameHex".into(), frame_hex),
+                (
+                    "receiveBootMs".into(),
+                    receive_boot_ms.map_or("unavailable".into(), |ms| ms.to_string()),
+                ),
+            ]),
+        ),
+        Event::PowerObserved {
+            acc,
+            sampled_boot_ms,
+            activated,
+        } => (
+            "native OEM power observed",
+            BTreeMap::from([
+                ("source".into(), "oem-observation".into()),
+                ("acc".into(), acc.to_string()),
+                ("sampledBootMs".into(), sampled_boot_ms.to_string()),
+                ("activated".into(), activated.to_string()),
+            ]),
+        ),
+        Event::Late {
+            reason,
+            activated,
+            power_observed,
+            inputs_ready,
+            sender_ready,
+        } => (
+            "native bootstrap retired",
+            BTreeMap::from([
+                ("reason".into(), reason.into()),
+                ("activated".into(), activated.to_string()),
+                ("powerObserved".into(), power_observed.to_string()),
+                ("inputsReady".into(), inputs_ready.to_string()),
+                ("senderReady".into(), sender_ready.to_string()),
+            ]),
+        ),
+        Event::ScanFailed {
+            stage,
+            errno,
+            scans,
+        } => (
+            "native OEM service scan failed",
+            BTreeMap::from([
+                ("stage".into(), stage.into()),
+                (
+                    "errno".into(),
+                    errno.map_or("none".into(), |errno| errno.to_string()),
+                ),
+                ("scans".into(), scans.to_string()),
+            ]),
+        ),
+        Event::ServiceSeen {
+            pid,
+            scan_ms,
+            scans,
+        } => (
+            "native OEM CAN service seen",
+            BTreeMap::from([
+                (
+                    "pid".into(),
+                    pid.map_or("unknown".into(), |pid| pid.to_string()),
+                ),
+                (
+                    "scanMs".into(),
+                    scan_ms.map_or("unknown".into(), |ms| ms.to_string()),
+                ),
+                ("scans".into(), scans.to_string()),
+            ]),
+        ),
+        Event::SettingsObserved {
+            facts,
+            sampled_boot_ms,
+        } => (
+            "native OEM settings observed",
+            facts
+                .record()
+                .into_iter()
+                .chain([(
+                    "sampledBootMs",
+                    sampled_boot_ms.map_or("unavailable".into(), |ms| ms.to_string()),
+                )])
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        ),
+        Event::TransmitterOpened {
+            ok,
+            reason,
+            open_ms,
+        } => (
+            "native CAN transmitter opened",
+            BTreeMap::from([
+                ("ok".into(), ok.to_string()),
+                ("reason".into(), reason.unwrap_or_else(|| "none".into())),
+                ("openMs".into(), open_ms.to_string()),
+            ]),
+        ),
+    };
+    match startup::boot_ms() {
+        Ok(observed) => {
+            fields.insert("observedBootMs".into(), observed.to_string());
+        }
+        Err(error) => {
+            fields.insert("observationClockUnavailable".into(), error.to_string());
+        }
+    }
+    if nanoseconds {
+        if let Ok(nanos) = startup::boot_ns() {
+            fields.insert("bootNs".into(), nanos.to_string());
+        }
+    }
+    let _ = store.write_log(
+        log::Source::daemon(),
+        voboost_contract::runtime_log::Record {
+            level,
+            component: "native".into(),
+            message: message.into(),
+            fields: fields.into_iter().collect(),
+        },
+    );
 }
 fn serve(
     stream: &mut UnixStream,
@@ -929,5 +1067,202 @@ mod client_authorization_tests {
         assert!(producer_required(&Command::SetStartup {
             startup: "none".into()
         }));
+    }
+}
+
+/// The production event sink writing into the real owner log.
+#[cfg(test)]
+mod native_event_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use voboost_contract::runtime_log::Event as LogEvent;
+
+    const SESSION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BOOT: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn owner() -> (tempfile::TempDir, server::Store, native::Runtime) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let logs = root.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = server::Store::new(root.path(), SESSION)
+            .unwrap()
+            .with_logger(log::Log::create(&logs, BOOT, SESSION).unwrap())
+            .unwrap();
+        (root, store, native::Runtime::default())
+    }
+
+    fn tier(root: &tempfile::TempDir, tier: &str) -> Vec<LogEvent> {
+        std::fs::read_to_string(
+            root.path()
+                .join("logs")
+                .join(SESSION)
+                .join(format!("{tier}-00000000000000000000.jsonl")),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+    }
+
+    #[test]
+    fn a_stream_of_acc_frames_is_bounded_in_the_real_log() {
+        // P1: each edge is one Info fact; a thousand steady frames in the same
+        // second leave at most one Debug sample, whichever the machine's pace.
+        let (root, mut store, mut runtime) = owner();
+        let on = [0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0];
+        let off = [0x6a, 8, 1, 0, 0, 0, 0, 0, 0, 0];
+        let mut events = Vec::new();
+        runtime.record_at(&on, &mut events, Some(1000));
+        for _ in 0..1000 {
+            runtime.record_at(&on, &mut events, Some(1000));
+        }
+        runtime.record_at(&off, &mut events, Some(2000));
+        runtime.record_at(&off, &mut events, Some(2000));
+        for event in events {
+            write_native_event(&mut store, event);
+        }
+        let frames: Vec<_> = tier(&root, "debug")
+            .into_iter()
+            .filter(|event| event.message == "native CAN power frame")
+            .collect();
+        let steady = frames
+            .iter()
+            .filter(|event| event.fields["edge"] == "false")
+            .count();
+        assert!(steady <= 2, "{steady} steady records for a thousand frames");
+        assert_eq!(frames.len(), steady + 2);
+        let edges: Vec<_> = frames
+            .iter()
+            .filter(|event| event.fields["edge"] == "true")
+            .collect();
+        assert_eq!(edges[0].level, log::Level::Info);
+        assert_eq!(edges[0].fields["on"], "true");
+        assert_eq!(edges[0].fields["activated"], "1");
+        assert_eq!(edges[0].fields["frameHex"], "6a080200000000000000");
+        assert_eq!(edges[0].fields["receiveBootMs"], "1000");
+        assert_eq!(edges[1].fields["on"], "false");
+        assert_eq!(edges[1].fields["activated"], "1", "ACC OFF opens no epoch");
+        assert!(frames[1..].iter().all(|event| {
+            (event.level == log::Level::Debug) == (event.fields["edge"] == "false")
+        }));
+        // The info tier holds exactly the edges, whatever the debug tier sampled.
+        let info: Vec<_> = tier(&root, "info")
+            .into_iter()
+            .filter(|event| event.message == "native CAN power frame")
+            .collect();
+        assert_eq!(info.len(), 2);
+        assert!(info.iter().all(|event| event.fields["edge"] == "true"));
+    }
+
+    #[test]
+    fn one_time_facts_are_info_and_rate_limited_detail_is_debug() {
+        let (root, mut store, _runtime) = owner();
+        write_native_event(
+            &mut store,
+            native::Event::Controller {
+                source: "vehicle-drive-forced-ev",
+                result: Ok(native_api::Progress::Waiting(native_api::Wait::Feedback)),
+                epoch: None,
+                power: Some(true),
+                late: false,
+                transport: true,
+            },
+        );
+        write_native_event(
+            &mut store,
+            native::Event::Late {
+                reason: "transport-ready",
+                activated: 1,
+                power_observed: true,
+                inputs_ready: false,
+                sender_ready: false,
+            },
+        );
+        write_native_event(
+            &mut store,
+            native::Event::ServiceSeen {
+                pid: Some(4242),
+                scan_ms: Some(7),
+                scans: 9,
+            },
+        );
+        write_native_event(
+            &mut store,
+            native::Event::ScanFailed {
+                stage: "process label",
+                errno: Some(13),
+                scans: 3,
+            },
+        );
+        write_native_event(
+            &mut store,
+            native::Event::SettingsObserved {
+                facts: Default::default(),
+                sampled_boot_ms: Some(5),
+            },
+        );
+        let debug = tier(&root, "debug");
+        assert_eq!(
+            debug
+                .iter()
+                .map(|event| (event.level.clone(), event.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (log::Level::Info, "native controller state changed"),
+                (log::Level::Info, "native bootstrap retired"),
+                (log::Level::Info, "native OEM CAN service seen"),
+                (log::Level::Error, "native OEM service scan failed"),
+                (log::Level::Debug, "native OEM settings observed"),
+            ]
+        );
+        assert_eq!(tier(&root, "info").len(), 4);
+        assert_eq!(tier(&root, "error").len(), 1);
+        // P10 explains the wait without any sample text.
+        let controller = &debug[0].fields;
+        assert_eq!(
+            (
+                &controller["epoch"],
+                &controller["power"],
+                &controller["late"],
+                &controller["transport"],
+            ),
+            (
+                &"none".to_string(),
+                &"true".to_string(),
+                &"false".to_string(),
+                &"true".to_string()
+            )
+        );
+        let late = &debug[1].fields;
+        assert_eq!(late["reason"], "transport-ready");
+        assert_eq!(late["powerObserved"], "true");
+        assert_eq!(late["inputsReady"], "false");
+        assert_eq!(debug[2].fields["pid"], "4242");
+        assert_eq!(debug[3].fields["errno"], "13");
+        // The kernel boot clock exists only on Android/Linux; a host names its absence.
+        let boot_clock = cfg!(any(target_os = "android", target_os = "linux"));
+        assert!(debug.iter().all(|event| {
+            event.fields.contains_key("observedBootMs") == boot_clock
+                && event.fields.contains_key("observationClockUnavailable") != boot_clock
+        }));
+        // Nanoseconds exist only where the kernel boot clock has them.
+        let nanoseconds = cfg!(any(target_os = "android", target_os = "linux"));
+        for (index, event) in debug.iter().enumerate() {
+            assert_eq!(
+                event.fields.contains_key("bootNs"),
+                nanoseconds && index < 3
+            );
+        }
+        // P6 names categories and integers only.
+        let settings = &debug[4].fields;
+        assert_eq!(settings["multiuser"], "unknown");
+        assert_eq!(settings["account"], "unknown");
+        assert_eq!(settings["dbBranch"], "none");
+        assert_eq!(settings["dbState"], "unknown");
+        assert_eq!(settings["userIdSet"], "false");
+        assert_eq!(settings["HUM_TBOX_DAILY_REPEAT"], "unknown");
+        assert_eq!(settings["sampledBootMs"], "5");
     }
 }

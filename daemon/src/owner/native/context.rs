@@ -4,6 +4,12 @@ use crate::native_api::{Command, Context, Failure, Lease, Progress, Read, Transm
 use std::time::{Duration, Instant};
 
 impl Runtime {
+    /// The power epoch a controller may act in; `None` keeps it waiting for ACC.
+    fn controller_epoch(&self) -> Option<u64> {
+        (self.power_observed && self.power == Some(true) && self.activated > 0)
+            .then_some(self.activated)
+    }
+
     #[cfg(test)]
     pub(crate) fn electric_action_test_pending(&self) -> bool {
         self.electric_action_pending.is_some()
@@ -203,6 +209,7 @@ impl Runtime {
             .controllers
             .remove(SOURCE)
             .unwrap_or_else(|| (codec.create)());
+        let controller_epoch = self.controller_epoch();
         let (result, accepted) = {
             let mut context = Source {
                 codec,
@@ -214,8 +221,7 @@ impl Runtime {
                 inputs: self.inputs.as_ref(),
                 late: self.late,
                 accepted: false,
-                epoch: (self.power_observed && self.power == Some(true) && self.activated > 0)
-                    .then_some(self.activated),
+                epoch: controller_epoch,
                 now_ms: super::clock::Stamp::now().boot_ms.unwrap_or_else(|| {
                     u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
                 }),
@@ -254,14 +260,19 @@ impl Runtime {
         let now = Instant::now();
         let mut events = Vec::new();
         if !self.power_observed {
-            let acc = self.enabled.iter().find_map(|source| {
-                host.vehicle_observation(source)
-                    .map(|observed| observed.acc)
-            });
-            match acc {
-                Some(0) => self.observe_power(false),
-                Some(2) => self.observe_power(true),
-                _ => {}
+            let observed = self
+                .enabled
+                .iter()
+                .find_map(|source| host.vehicle_observation(source));
+            // P2: the OEM observation, not a CAN frame, opened this power observation.
+            if let Some(acc @ (0 | 2)) = observed.as_ref().map(|observed| observed.acc) {
+                let sampled_boot_ms = observed.map_or(0, |observed| observed.sampled_boot_ms);
+                self.observe_power(acc == 2);
+                events.push(Event::PowerObserved {
+                    acc,
+                    sampled_boot_ms,
+                    activated: self.activated,
+                });
             }
         }
 
@@ -270,7 +281,7 @@ impl Runtime {
             .iter()
             .any(|source| host.command_transport_ready(source))
         {
-            self.enter_late();
+            events.extend(self.enter_late("transport-ready"));
         }
         if self.inputs.is_none()
             && now >= self.inputs_retry_at
@@ -343,6 +354,10 @@ impl Runtime {
                             events.push(Event::Controller {
                                 source: codec.id,
                                 result,
+                                epoch: self.controller_epoch(),
+                                power: self.power,
+                                late: self.late,
+                                transport: false,
                             });
                         }
                         continue;
@@ -428,7 +443,8 @@ impl Runtime {
                     }
                 }
             }
-            let (mut result, accepted) = {
+            let controller_epoch = self.controller_epoch();
+            let (mut result, accepted, transport) = {
                 let mut context = Source {
                     codec,
                     admission,
@@ -439,14 +455,14 @@ impl Runtime {
                     inputs: self.inputs.as_ref(),
                     late: self.late,
                     accepted: false,
-                    epoch: (self.power_observed && self.power == Some(true) && self.activated > 0)
-                        .then_some(self.activated),
+                    epoch: controller_epoch,
                     now_ms: super::clock::Stamp::now().boot_ms.unwrap_or_else(|| {
                         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
                     }),
                 };
                 let result = agent.step(&mut context);
-                (result, context.accepted)
+                // P10: the transport as the controller itself saw it after its step.
+                (result, context.accepted, context.transport_ready())
             };
             if self
                 .sender
@@ -482,6 +498,10 @@ impl Runtime {
                 events.push(Event::Controller {
                     source: codec.id,
                     result,
+                    epoch: self.controller_epoch(),
+                    power: self.power,
+                    late: self.late,
+                    transport,
                 });
             }
         }
@@ -1122,8 +1142,8 @@ mod tests {
                 });
             }
             if next == 2 {
-                runtime.record_power(&[0x6a, 8, 1, 0, 0, 0, 0, 0, 0, 0]);
-                runtime.record_power(&[0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+                runtime.record_power(&[0x6a, 8, 1, 0, 0, 0, 0, 0, 0, 0], &mut Vec::new(), None);
+                runtime.record_power(&[0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0], &mut Vec::new(), None);
                 assert_eq!(runtime.activated, 2);
             }
             if next == 5 {
@@ -1132,7 +1152,7 @@ mod tests {
                 assert!(runtime.electric_action_fence.is_some());
             }
             if next == 4 || next == 5 {
-                runtime.record_power(&[0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+                runtime.record_power(&[0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0], &mut Vec::new(), None);
                 assert_eq!(
                     runtime.activated, 1,
                     "receiver reconnect is not a new power activation"
@@ -1397,7 +1417,15 @@ mod tests {
         assert!(context.sender.is_none());
         assert!(!context.accepted);
         let mut runtime = Runtime::default();
-        runtime.enter_late();
+        let late = runtime.enter_late("transport-ready");
+        assert!(matches!(
+            late,
+            Some(Event::Late {
+                reason: "transport-ready",
+                ..
+            })
+        ));
+        assert!(runtime.enter_late("inputs-service").is_none());
         runtime.configure(&BTreeSet::new());
         runtime.step(&mut owner);
         assert!(runtime.late);

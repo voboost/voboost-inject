@@ -5,6 +5,7 @@ mod clock;
 mod compatibility;
 mod context;
 mod inputs;
+pub(crate) mod probe;
 mod rx;
 mod transmit;
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,7 +145,7 @@ pub(super) trait Host {
     }
 }
 
-pub enum Event {
+pub(crate) enum Event {
     Datagram {
         capture: capture::Datagram,
         sequence: u64,
@@ -165,6 +166,11 @@ pub enum Event {
     Controller {
         source: &'static str,
         result: Result<crate::native_api::Progress, crate::native_api::Failure>,
+        // P10: why the controller waits; `transport` is its command transport readiness.
+        epoch: Option<u64>,
+        power: Option<bool>,
+        late: bool,
+        transport: bool,
     },
     ReceiverSubscribed,
     ReceiverAvailable,
@@ -176,6 +182,52 @@ pub enum Event {
         source: &'static str,
         key: &'static str,
         value: i32,
+    },
+    /// P1: a CAN ACC frame. An edge changed the observed power state or opened a
+    /// new epoch; a steady frame repeats the recorded state at most once per second.
+    PowerFrame {
+        edge: bool,
+        on: bool,
+        activated: u64,
+        frame_hex: String,
+        receive_boot_ms: Option<u64>,
+    },
+    /// P2: the OEM observation supplied the first power state of this receiver epoch.
+    PowerObserved {
+        acc: i32,
+        sampled_boot_ms: u64,
+        activated: u64,
+    },
+    /// P3: the first trigger that retired the bootstrap defaults.
+    Late {
+        reason: &'static str,
+        activated: u64,
+        power_observed: bool,
+        inputs_ready: bool,
+        sender_ready: bool,
+    },
+    /// P4: a bootstrap-trigger scan refused at a stage.
+    ScanFailed {
+        stage: &'static str,
+        errno: Option<i32>,
+        scans: u64,
+    },
+    /// P5: the OEM CAN service process was first observed.
+    ServiceSeen {
+        pid: Option<u32>,
+        scan_ms: Option<u64>,
+        scans: u64,
+    },
+    /// P6: the PII-free facts of one OEM settings observation.
+    SettingsObserved {
+        facts: inputs::SettingsFacts,
+        sampled_boot_ms: Option<u64>,
+    },
+    /// P7: the raw transmitter finished opening its CAN device.
+    TransmitterOpened {
+        ok: bool,
+        reason: Option<String>,
+        open_ms: u64,
     },
 }
 
@@ -226,6 +278,7 @@ pub struct Runtime {
     capability_errors: BTreeMap<&'static str, String>,
     transmit_error: Option<(String, bool)>,
     late: bool,
+    power_frames: probe::Cadence<()>,
 }
 
 impl Default for Runtime {
@@ -275,16 +328,28 @@ impl Default for Runtime {
             capability_errors: BTreeMap::new(),
             transmit_error: None,
             late: false,
+            power_frames: probe::Cadence::default(),
         }
     }
 }
 
 impl Runtime {
-    // The stage is process-local and resets when the owner restarts; no file is modified.
-    fn enter_late(&mut self) {
+    /// The stage is process-local and resets when the owner restarts; no file is modified.
+    /// The first entry reports the trigger and the state it closed (P3).
+    fn enter_late(&mut self, reason: &'static str) -> Option<Event> {
         if self.late {
-            return;
+            return None;
         }
+        let event = Event::Late {
+            reason,
+            activated: self.activated,
+            power_observed: self.power_observed,
+            inputs_ready: self
+                .inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.error().is_none()),
+            sender_ready: self.sender.as_ref().is_some_and(transmit::Sender::ready),
+        };
         self.late = true;
         if let Some(inputs) = self.inputs.as_mut() {
             inputs.finish_bootstrap();
@@ -294,6 +359,7 @@ impl Runtime {
         if let Some(sender) = self.sender.as_mut() {
             sender.retire();
         }
+        Some(event)
     }
 
     pub fn configure(&mut self, enabled: &BTreeSet<String>) {
@@ -408,10 +474,11 @@ impl Runtime {
         Some(self.activated)
     }
 
-    pub fn poll(&mut self) -> Vec<Event> {
+    pub(crate) fn poll(&mut self) -> Vec<Event> {
         self.observe_time(clock::Stamp::now());
+        let mut events = Vec::new();
         if let Some(inputs) = self.inputs.as_mut() {
-            inputs.poll();
+            events.extend(inputs.poll());
             if let Some(powertrain) = inputs
                 .powertrain()
                 .filter(|powertrain| Some(*powertrain) != self.probed_powertrain)
@@ -447,9 +514,8 @@ impl Runtime {
             .as_ref()
             .is_some_and(|inputs| inputs.service_seen())
         {
-            self.enter_late();
+            events.extend(self.enter_late("inputs-service"));
         }
-        let mut events = Vec::new();
         if changed_input_error {
             if let Some((reason, expected)) = self.inputs_error.as_ref() {
                 events.push(Event::InputsUnavailable {
@@ -461,13 +527,14 @@ impl Runtime {
         if let Some(source) = self.sender.as_mut().and_then(transmit::Sender::poll) {
             self.invalidate_feedback(source);
         }
+        events.extend(self.sender.as_mut().and_then(transmit::Sender::take_opened));
 
         if self
             .sender
             .as_ref()
             .is_some_and(|sender| sender.late_required())
         {
-            self.enter_late();
+            events.extend(self.enter_late("sender-service"));
         }
         if let Some(sender) = self.sender.as_ref() {
             if let Some(error) = sender.error() {
@@ -596,13 +663,13 @@ impl Runtime {
         }
         match frame {
             Some(frame) if !self.discard_rx => {
-                if self.record(frame, events) {
+                if self.record_at(frame, events, boot_ms) {
                     self.rx.discard();
                 }
             }
             Some(frame) => {
                 self.rx.discard();
-                self.record_power(frame);
+                self.record_power(frame, events, boot_ms);
             }
             None => {
                 self.discard_rx = false;
@@ -611,13 +678,39 @@ impl Runtime {
         }
     }
 
-    fn record_power(&mut self, frame: &[u8]) {
-        if frame.len() == 10 && frame[0] == 0x6a && frame[1] == 8 {
-            match frame[2] & 7 {
-                1 => self.observe_power(false),
-                2 => self.observe_power(true),
-                _ => {}
-            }
+    /// P1: every ACC edge is a fact; a steady frame is sampled at most once per second.
+    fn record_power(
+        &mut self,
+        frame: &[u8],
+        events: &mut Vec<Event>,
+        receive_boot_ms: Option<u64>,
+    ) {
+        if frame.len() != 10 || frame[0] != 0x6a || frame[1] != 8 {
+            return;
+        }
+        let on = match frame[2] & 7 {
+            1 => false,
+            2 => true,
+            _ => return,
+        };
+        let edge = self.power != Some(on) || (on && self.wake_pending);
+        self.observe_power(on);
+        // An edge restarts the steady cadence; a steady frame waits for its second.
+        let recorded = if edge {
+            self.power_frames = probe::Cadence::default();
+            true
+        } else {
+            self.power_frames
+                .burst(Instant::now(), 0, Duration::from_secs(1))
+        };
+        if recorded {
+            events.push(Event::PowerFrame {
+                edge,
+                on,
+                activated: self.activated,
+                frame_hex: hex::encode(frame),
+                receive_boot_ms,
+            });
         }
     }
 
@@ -636,8 +729,19 @@ impl Runtime {
         self.power_observed = true;
     }
 
+    #[cfg(test)]
     fn record(&mut self, frame: &[u8], events: &mut Vec<Event>) -> bool {
-        self.record_power(frame);
+        self.record_at(frame, events, clock::Stamp::now().boot_ms)
+    }
+
+    /// A frame received at `receive_boot_ms` (P1 keeps the kernel receive time).
+    pub(super) fn record_at(
+        &mut self,
+        frame: &[u8],
+        events: &mut Vec<Event>,
+        receive_boot_ms: Option<u64>,
+    ) -> bool {
+        self.record_power(frame, events, receive_boot_ms);
         let mut discarded = false;
         if !self.available {
             self.available = true;
@@ -741,8 +845,8 @@ mod tests {
         let mut runtime = runtime();
         runtime.enabled.insert("vehicle-drive-forced-ev");
         runtime.rx.open();
-        runtime.record_power(&[0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
         let mut events = Vec::new();
+        runtime.record_power(&[0x6a, 8, 2, 0, 0, 0, 0, 0, 0, 0], &mut events, Some(1));
         runtime.accept_received(can::Received::Empty, &mut events, Some(1));
         let epoch = runtime.activated;
         for mode in [3, 4, 2, 3, 4, 2] {

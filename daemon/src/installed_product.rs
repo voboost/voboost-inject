@@ -1,6 +1,9 @@
 //! One product artifact-to-installed-authority mapping.
 
 use std::path::Path;
+#[cfg(any(target_os = "android", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
@@ -207,18 +210,24 @@ pub(crate) fn verify_installed_apk_identity_until(
     deadline: Instant,
 ) -> Result<(String, std::fs::Metadata), String> {
     if Instant::now() >= deadline {
-        return Err("installed APK observation deadline".into());
+        return Err(apk_refused(
+            "deadline",
+            "installed APK observation deadline",
+        ));
     }
     if artifact.role != ArtifactRole::App {
-        return Err("installed APK observation requires the app artifact".into());
+        return Err(apk_refused(
+            "artifact",
+            "installed APK observation requires the app artifact",
+        ));
     }
     let expected_version = artifact
         .version_code
-        .ok_or_else(|| "candidate APK versionCode is absent".to_string())?;
+        .ok_or_else(|| apk_refused("artifact", "candidate APK versionCode is absent"))?;
     let expected_certificate = artifact
         .certificate_sha256
         .as_deref()
-        .ok_or_else(|| "candidate APK certificate is absent".to_string())?;
+        .ok_or_else(|| apk_refused("artifact", "candidate APK certificate is absent"))?;
     #[cfg(target_os = "android")]
     {
         let _ = root_path;
@@ -226,8 +235,10 @@ pub(crate) fn verify_installed_apk_identity_until(
             artifact.size,
             &artifact.sha256,
             deadline,
-        )?;
-        let path_c = CString::new(path.as_str()).map_err(|_| "installed APK path contains NUL")?;
+        )
+        .map_err(|error| apk_refused("pm-path", &error))?;
+        let path_c = CString::new(path.as_str())
+            .map_err(|_| apk_refused("pm-path", "installed APK path contains NUL"))?;
         let fd = unsafe {
             libc::open(
                 path_c.as_ptr(),
@@ -235,52 +246,80 @@ pub(crate) fn verify_installed_apk_identity_until(
             )
         };
         if fd < 0 {
-            return Err(format!(
-                "open installed APK signer authority: {}",
-                std::io::Error::last_os_error()
+            return Err(apk_refused(
+                "open",
+                &format!(
+                    "open installed APK signer authority: {}",
+                    std::io::Error::last_os_error()
+                ),
             ));
         }
         let file = unsafe { File::from_raw_fd(fd) };
-        let before =
-            voboost_contract::apk::FileStamp::read(&file).map_err(|error| error.to_string())?;
+        let before = voboost_contract::apk::FileStamp::read(&file)
+            .map_err(|error| apk_refused("signer", &error.to_string()))?;
         let signer = voboost_contract::apk::signer_sha256_v2_v3_until(&file, before, deadline)
-            .map_err(|error| error.to_string())?;
-        let after =
-            voboost_contract::apk::FileStamp::read(&file).map_err(|error| error.to_string())?;
+            .map_err(|error| apk_refused("signer", &error.to_string()))?;
+        let after = voboost_contract::apk::FileStamp::read(&file)
+            .map_err(|error| apk_refused("signer", &error.to_string()))?;
         if before != after || hex::encode(signer) != expected_certificate {
-            return Err("installed APK signer identity differs".into());
+            return Err(apk_refused(
+                if before != after {
+                    "file-changed"
+                } else {
+                    "signer"
+                },
+                "installed APK signer identity differs",
+            ));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("installed APK observation deadline".into());
+            return Err(apk_refused(
+                "deadline",
+                "installed APK observation deadline",
+            ));
         }
-        let version = apk_version_from_query(crate::fixed_process::output(
-            "/system/bin/dumpsys",
-            &["package", "ru.voboost"],
-            remaining.min(Duration::from_secs(2)),
-            1024 * 1024,
-        ))?;
+        let query = Instant::now();
+        let version = apk_version_queried(
+            crate::fixed_process::output(
+                "/system/bin/dumpsys",
+                &["package", "ru.voboost"],
+                remaining.min(Duration::from_secs(2)),
+                1024 * 1024,
+            ),
+            query.elapsed(),
+        )?;
         if version != expected_version {
-            return Err("installed APK versionCode differs".into());
+            return Err(apk_refused("version", "installed APK versionCode differs"));
         }
         if crate::installed_apk::observe_installed_apk_until(
             artifact.size,
             &artifact.sha256,
             deadline,
-        )? != path
+        )
+        .map_err(|error| apk_refused("pm-path", &error))?
+            != path
         {
-            return Err("installed APK path changed while observing identity".into());
+            return Err(apk_refused(
+                "path-changed",
+                "installed APK path changed while observing identity",
+            ));
         }
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
-        let final_stamp =
-            voboost_contract::apk::FileStamp::read(&file).map_err(|error| error.to_string())?;
-        let reopened = File::open(&path).map_err(|error| error.to_string())?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| apk_refused("signer", &error.to_string()))?;
+        let final_stamp = voboost_contract::apk::FileStamp::read(&file)
+            .map_err(|error| apk_refused("signer", &error.to_string()))?;
+        let reopened =
+            File::open(&path).map_err(|error| apk_refused("signer", &error.to_string()))?;
         if final_stamp != before
             || voboost_contract::apk::FileStamp::read(&reopened)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| apk_refused("signer", &error.to_string()))?
                 != before
         {
-            return Err("installed APK file changed while observing identity".into());
+            return Err(apk_refused(
+                "file-changed",
+                "installed APK file changed while observing identity",
+            ));
         }
         return Ok((path, metadata));
     }
@@ -383,6 +422,159 @@ fn apk_version_from_query(
         .into(),
     });
     Err(error)
+}
+
+/// P13: the last recorded refusal of the installed APK observation and the end of
+/// its one-second interval. The state spans every verification of this process.
+static REFUSED_STAGE: Mutex<Option<((&'static str, String), Instant)>> = Mutex::new(None);
+
+/// P13: a refusal keeps its error text for the caller and names the stage that
+/// refused. A changed (stage, reason) is recorded; nothing is recorded within a
+/// second of the last one. The log carries closed tokens only, because the error
+/// text can quote the package manager's answer.
+fn apk_refused(stage: &'static str, error: &str) -> String {
+    let reason = refusal_reason(error);
+    if let Ok(mut last) = REFUSED_STAGE.lock() {
+        if stage_refused(&mut last, Instant::now(), stage, reason) {
+            let stamp = crate::agent_state::boot_elapsed_ms();
+            crate::log::producer(crate::canonical_log::ProducerRecord {
+                level: crate::canonical_log::Level::Error,
+                component: "installed-product".into(),
+                message: "Installed APK observation refused".into(),
+                fields: [
+                    ("stage".into(), stage.into()),
+                    ("reason".into(), reason.into()),
+                    (
+                        "errno".into(),
+                        refusal_errno(error).map_or("none".into(), |errno| errno.to_string()),
+                    ),
+                    (
+                        "bootId".into(),
+                        crate::operation_contract::current_boot_id()
+                            .unwrap_or_else(|_| "unavailable".into()),
+                    ),
+                    (
+                        "bootElapsedMs".into(),
+                        stamp.map_or_else(|| "unavailable".into(), |ms| ms.to_string()),
+                    ),
+                ]
+                .into(),
+            });
+        }
+    }
+    error.to_string()
+}
+
+/// The closed reason of a refusal. The specific package manager markers come
+/// first; the text itself never reaches the log.
+fn refusal_reason(error: &str) -> &'static str {
+    const KNOWN: [(&str, &str); 23] = [
+        ("Can't find service: package", "package-service-unavailable"),
+        (
+            "Unable to get default service manager!",
+            "service-manager-unavailable",
+        ),
+        ("installed application path query failed", "pm-query-failed"),
+        ("path query deadline", "deadline"),
+        ("verification deadline", "deadline"),
+        ("observation deadline", "deadline"),
+        ("requires the app artifact", "role"),
+        ("versionCode is absent", "version-absent"),
+        ("certificate is absent", "certificate-absent"),
+        ("path contains NUL", "path-invalid"),
+        ("is not UTF-8", "pm-output-invalid"),
+        ("no exact base APK path", "pm-output-invalid"),
+        ("lacks package prefix", "pm-output-invalid"),
+        ("path is unsafe", "pm-path-unsafe"),
+        ("expected exactly one installed base APK", "scan-candidates"),
+        ("open installed base APK", "open-failed"),
+        ("open installed APK signer authority", "open-failed"),
+        ("identity differs from descriptor", "identity-differs"),
+        ("signer identity differs", "signer-differs"),
+        ("changed or differs from descriptor", "identity-changed"),
+        ("versionCode differs", "version-differs"),
+        ("path changed while observing identity", "path-changed"),
+        ("file changed while observing identity", "file-changed"),
+    ];
+    KNOWN
+        .iter()
+        .find(|(needle, _)| error.contains(needle))
+        .map_or("other", |(_, reason)| *reason)
+}
+
+/// The kernel errno an error text quotes, when it quotes one.
+fn refusal_errno(error: &str) -> Option<i32> {
+    error
+        .split("(os error ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|number| number.trim().parse().ok())
+}
+
+/// A refusal is a new fact only when it differs from the recorded one and the
+/// interval since that record has passed.
+fn stage_refused(
+    last: &mut Option<((&'static str, String), Instant)>,
+    now: Instant,
+    stage: &'static str,
+    reason: &str,
+) -> bool {
+    if last
+        .as_ref()
+        .is_some_and(|((known_stage, known_reason), until)| {
+            (*known_stage == stage && known_reason == reason) || now < *until
+        })
+    {
+        return false;
+    }
+    *last = Some(((stage, reason.to_string()), now + Duration::from_secs(1)));
+    true
+}
+
+/// P14: the first successful version query of this process.
+#[cfg(any(target_os = "android", test))]
+static VERSION_OBSERVED: AtomicBool = AtomicBool::new(false);
+
+/// The version query outcome; the first success of the process is one Info record.
+#[cfg(any(target_os = "android", test))]
+fn apk_version_queried(
+    result: Result<crate::fixed_process::BoundedOutput, String>,
+    duration: Duration,
+) -> Result<u64, String> {
+    let version = apk_version_from_query(result)?;
+    record_version_observed(&VERSION_OBSERVED, duration);
+    Ok(version)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn record_version_observed(observed: &AtomicBool, duration: Duration) {
+    if observed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let stamp = crate::agent_state::boot_elapsed_ms();
+    crate::log::producer(crate::canonical_log::ProducerRecord {
+        level: crate::canonical_log::Level::Info,
+        component: "installed-product".into(),
+        message: "Installed APK version query succeeded".into(),
+        fields: [
+            (
+                "bootId".into(),
+                crate::operation_contract::current_boot_id()
+                    .unwrap_or_else(|_| "unavailable".into()),
+            ),
+            (
+                "bootElapsedMs".into(),
+                stamp.map_or_else(|| "unavailable".into(), |ms| ms.to_string()),
+            ),
+            (
+                "durationMs".into(),
+                u64::try_from(duration.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .to_string(),
+            ),
+        ]
+        .into(),
+    });
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -736,6 +928,207 @@ mod tests {
         assert_eq!(timeout.fields["reason"], "runner-timeout");
         assert_eq!(timeout.fields["stdout"], "unavailable");
         assert_eq!(timeout.fields["stderr"], "unavailable");
+    }
+
+    #[test]
+    fn refusal_reasons_are_closed_tokens_with_the_quoted_errno() {
+        // P13: every error text of the observation maps to one token; the package
+        // manager's answer is classified by its fixed markers and never copied.
+        for (error, reason) in [
+            ("installed APK observation requires the app artifact", "role"),
+            ("installed APK observation deadline", "deadline"),
+            ("installed base APK verification deadline", "deadline"),
+            (
+                "installed base APK path unavailable: pm probe: installed application path query failed: exit=1 detail=Can't find service: package; scan: open /data/app: Permission denied (os error 13)",
+                "package-service-unavailable",
+            ),
+            (
+                "installed base APK path unavailable: pm probe: installed application path query failed: exit=1 detail=Unable to get default service manager!; scan: open /data/app: Permission denied (os error 13)",
+                "service-manager-unavailable",
+            ),
+            (
+                "installed base APK path unavailable: pm probe: installed application path query failed: exit=1 detail=/data/app/ru.voboost-1/base.apk; scan: expected exactly one installed base APK, found 0",
+                "pm-query-failed",
+            ),
+            (
+                "installed base APK path unavailable: pm probe: installed APK path is not UTF-8; scan: expected exactly one installed base APK, found 2",
+                "pm-output-invalid",
+            ),
+            ("open installed base APK: Permission denied (os error 13)", "open-failed"),
+            (
+                "open installed APK signer authority: No such file or directory (os error 2)",
+                "open-failed",
+            ),
+            ("installed base APK identity differs from descriptor", "identity-differs"),
+            ("installed APK signer identity differs", "signer-differs"),
+            (
+                "installed base APK changed or differs from descriptor",
+                "identity-changed",
+            ),
+            ("installed APK versionCode differs", "version-differs"),
+            (
+                "installed APK path changed while observing identity",
+                "path-changed",
+            ),
+            (
+                "installed APK file changed while observing identity",
+                "file-changed",
+            ),
+            ("candidate APK versionCode is absent", "version-absent"),
+            ("candidate APK certificate is absent", "certificate-absent"),
+            ("installed APK path contains NUL", "path-invalid"),
+            ("installed application has no exact base APK path", "pm-output-invalid"),
+            ("installed APK path lacks package prefix", "pm-output-invalid"),
+            ("installed base APK path is unsafe", "pm-path-unsafe"),
+            ("something no fixture anticipated", "other"),
+        ] {
+            assert_eq!(refusal_reason(error), reason, "{error}");
+        }
+        assert_eq!(
+            refusal_errno("open installed base APK: Permission denied (os error 13)"),
+            Some(13)
+        );
+        assert_eq!(refusal_errno("installed APK versionCode differs"), None);
+        assert_eq!(refusal_errno("failed (os error not-a-number)"), None);
+    }
+
+    #[test]
+    fn a_refusal_stream_is_one_record_per_changed_stage_and_second() {
+        // P13: two refusals alternating every millisecond across a hundred seconds
+        // stay at one record per second; a known refusal is never repeated.
+        let start = Instant::now();
+        let mut last = None;
+        let mut recorded = 0;
+        for index in 0..100_000_u32 {
+            let stage = if index % 2 == 0 { "pm-path" } else { "signer" };
+            if stage_refused(
+                &mut last,
+                start + Duration::from_millis(u64::from(index)),
+                stage,
+                "refused",
+            ) {
+                recorded += 1;
+            }
+        }
+        assert_eq!(recorded, 100);
+        let late = start + Duration::from_secs(3600);
+        // The last recorded refusal was at the signer stage; the other stage is new.
+        assert!(stage_refused(&mut last, late, "pm-path", "refused"));
+        assert!(!stage_refused(
+            &mut last,
+            late + Duration::from_secs(2),
+            "pm-path",
+            "refused"
+        ));
+        assert!(!stage_refused(
+            &mut last,
+            late + Duration::from_millis(500),
+            "open",
+            "refused"
+        ));
+        assert!(stage_refused(
+            &mut last,
+            late + Duration::from_secs(1),
+            "open",
+            "refused"
+        ));
+        // A new reason at a known stage is a new fact once the interval has passed.
+        assert!(!stage_refused(
+            &mut last,
+            late + Duration::from_millis(1500),
+            "open",
+            "other"
+        ));
+        assert!(stage_refused(
+            &mut last,
+            late + Duration::from_secs(9),
+            "open",
+            "other"
+        ));
+    }
+
+    #[test]
+    fn apk_refusal_and_first_success_records_carry_stage_and_boot_time() {
+        use crate::canonical_log::{with_test_log, CanonicalLog, Level, Query};
+        use std::os::unix::process::ExitStatusExt;
+        let directory = tempfile::tempdir().unwrap();
+        let logs = directory.path().join("logs");
+        let boot_before = crate::agent_state::boot_elapsed_ms().unwrap();
+        with_test_log(&logs, || {
+            // Other tests may record into this process-wide cadence meanwhile; they
+            // can only suppress a record here, never add one to this log. The text
+            // quotes the package manager's answer; the log keeps a closed token.
+            let quoted = "installed base APK path unavailable: pm probe: installed application path query failed: exit=1 detail=package:/data/app/ru.voboost-PRIVATE/base.apk; scan: expected exactly one installed base APK, found 0";
+            for _ in 0..1000 {
+                assert_eq!(apk_refused("pm-path", quoted), quoted);
+            }
+            let query = || crate::fixed_process::BoundedOutput {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: b"versionCode=42\n".to_vec(),
+                stderr: Vec::new(),
+            };
+            assert_eq!(
+                apk_version_queried(Ok(query()), Duration::from_millis(7)).unwrap(),
+                42
+            );
+            assert_eq!(
+                apk_version_queried(Ok(query()), Duration::from_millis(7)).unwrap(),
+                42
+            );
+            // A local flag proves the once-per-process rule by itself.
+            let flag = AtomicBool::new(false);
+            record_version_observed(&flag, Duration::from_millis(5));
+            record_version_observed(&flag, Duration::from_millis(5));
+        });
+        let boot_after = crate::agent_state::boot_elapsed_ms().unwrap();
+        let records = CanonicalLog::open_for_export(&logs)
+            .unwrap()
+            .query(&Query {
+                after_sequence: 0,
+                limit: 100,
+                levels: vec![Level::Error, Level::Info],
+                kinds: vec![],
+                agent_ids: vec![],
+                search: None,
+                from_epoch_millis: 0,
+                to_epoch_millis: u64::MAX,
+            })
+            .unwrap()
+            .records;
+        let boot_id =
+            crate::operation_contract::current_boot_id().unwrap_or_else(|_| "unavailable".into());
+        for record in &records {
+            assert_eq!(record.component, "installed-product");
+            assert_eq!(record.fields["bootId"], boot_id);
+            let ms = record.fields["bootElapsedMs"].parse::<u64>().unwrap();
+            assert!((boot_before..=boot_after).contains(&ms));
+        }
+        let refused: Vec<_> = records
+            .iter()
+            .filter(|record| record.message == "Installed APK observation refused")
+            .collect();
+        assert!(refused.len() <= 1);
+        if let [record] = refused.as_slice() {
+            assert_eq!(record.level, Level::Error);
+            assert_eq!(record.fields["stage"], "pm-path");
+            assert_eq!(record.fields["reason"], "pm-query-failed");
+            assert_eq!(record.fields["errno"], "none");
+            assert!(!serde_json::to_string(record).unwrap().contains("PRIVATE"));
+        }
+        let succeeded: Vec<_> = records
+            .iter()
+            .filter(|record| record.message == "Installed APK version query succeeded")
+            .collect();
+        // The global first success may belong to another test; the local flag is exact.
+        assert!((1..=2).contains(&succeeded.len()));
+        assert!(succeeded.iter().all(|record| record.level == Level::Info));
+        assert_eq!(
+            succeeded
+                .iter()
+                .filter(|record| record.fields["durationMs"] == "5")
+                .count(),
+            1
+        );
     }
 
     #[test]
