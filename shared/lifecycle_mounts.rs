@@ -370,6 +370,16 @@ pub(super) fn resolve_fixed_target(path: &str) -> Result<String, String> {
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(super) fn remount_boundary(mount: &RequiredMount, read_only: bool) -> Result<(), String> {
+    // The caller revalidates the exact journaled mount before recovery.
+    // Android may have already restored it across a reboot. Avoid an
+    // unnecessary remount syscall, which can fail on an already-RO root.
+    if read_only {
+        let target = std::ffi::CString::new(mount.mount_point.as_str())
+            .map_err(|_| "resolved mount point contains NUL".to_string())?;
+        if boundary_is_read_only(&target) {
+            return Ok(());
+        }
+    }
     let native = remount_boundary_native_with(
         mount,
         read_only,
@@ -522,11 +532,27 @@ fn boundary_is_read_only(target: &std::ffi::CStr) -> bool {
 }
 
 /// Apply a protected mutation with the production scoped remount backend.
+#[cfg(test)]
 pub(super) fn scoped_remount_with<V, S, M>(
+    mounts: &[RequiredMount],
+    verify: V,
+    set_read_only: S,
+    mutation: M,
+) -> Result<(), String>
+where
+    V: FnMut() -> Result<Vec<RequiredMount>, String>,
+    S: FnMut(&RequiredMount, bool) -> Result<(), String>,
+    M: FnOnce() -> Result<(), String>,
+{
+    scoped_remount_to_reboot_with(mounts, verify, set_read_only, mutation, false)
+}
+
+fn scoped_remount_to_reboot_with<V, S, M>(
     mounts: &[RequiredMount],
     mut verify: V,
     mut set_read_only: S,
     mutation: M,
+    reboot_on_success: bool,
 ) -> Result<(), String>
 where
     V: FnMut() -> Result<Vec<RequiredMount>, String>,
@@ -552,6 +578,9 @@ where
     }
     if primary.is_none() {
         primary = mutation().err();
+    }
+    if reboot_on_success && primary.is_none() {
+        return Ok(());
     }
     let mut restore = Vec::new();
     for mount in writable.into_iter().rev() {
@@ -803,7 +832,7 @@ where
     let mountinfo = read_mountinfo_bounded()?;
     let mounts = resolve_required_mounts(&mountinfo, &resolved_refs)?;
     let journal = publish_remount_journal(target_set, &mounts)?;
-    let mutation_result = scoped_remount_with(
+    let mutation_result = scoped_remount_to_reboot_with(
         &mounts,
         || {
             let resolved = fixed_targets
@@ -822,7 +851,13 @@ where
             block::remount(mount, ro, entry.block_read_only)
         },
         mutation,
+        true,
     );
+    if mutation_result.is_ok() {
+        fs::remove_file(remount_journal_path())
+            .map_err(|error| format!("remove remount journal: {error}"))?;
+        return fsync_parent(Path::new(remount_journal_path()));
+    }
     let recovery_result = recover_pending_remounts();
     match (mutation_result, recovery_result) {
         (Ok(()), Ok(())) => Ok(()),

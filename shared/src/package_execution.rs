@@ -88,6 +88,10 @@ fn reconcile_with(commands: &mut impl Commands, desired: Admission) -> Result<()
             commands.verify_no_job()?;
         }
         Admission::Enabled => {
+            let user_state = commands.command(&["activity", "get-started-user-state", "0"])?;
+            if user_state.trim() != "RUNNING_UNLOCKED" {
+                return Err("Android user 0 is not unlocked for APK execution".into());
+            }
             commands.command(&["package", "enable", "--user", "0", PACKAGE])?;
             if observe(commands)? != Admission::Enabled {
                 return Err("APK enable unconfirmed".into());
@@ -230,6 +234,7 @@ mod tests {
         fail: Option<usize>,
         live: bool,
         scheduler_ack: bool,
+        user_unlocked: bool,
         job_absent: bool,
     }
     impl Commands for Fake {
@@ -241,6 +246,13 @@ mod tests {
             }
             if args[0] == "user" {
                 return Ok("Users:\n\tUserInfo{0:Owner:13} running\n".into());
+            }
+            if args[1] == "get-started-user-state" {
+                return Ok(if self.user_unlocked {
+                    "RUNNING_UNLOCKED\n".into()
+                } else {
+                    "RUNNING_LOCKED\n".into()
+                });
             }
             if args[1] == "disable-user" {
                 self.state = Admission::Disabled;
@@ -290,6 +302,7 @@ mod tests {
             fail: None,
             live: true,
             scheduler_ack: true,
+            user_unlocked: true,
             job_absent: true,
         }
     }
@@ -315,7 +328,7 @@ mod tests {
     }
     #[test]
     fn every_interrupted_enable_retries_schedule_after_verified_enable() {
-        for step in 1..=5 {
+        for step in 1..=6 {
             let mut f = fake();
             f.state = Admission::Disabled;
             f.fail = Some(step);
@@ -324,6 +337,18 @@ mod tests {
             reconcile_with(&mut f, Admission::Enabled).unwrap();
             assert_eq!(f.calls.last().unwrap()[1], "broadcast");
         }
+    }
+    #[test]
+    fn locked_user_blocks_enable_but_does_not_block_disable() {
+        let mut f = fake();
+        f.state = Admission::Disabled;
+        f.user_unlocked = false;
+        assert!(reconcile_with(&mut f, Admission::Enabled).is_err());
+        assert_eq!(f.state, Admission::Disabled);
+        assert_eq!(f.calls.len(), 2);
+        reconcile_with(&mut f, Admission::Disabled).unwrap();
+        f.user_unlocked = true;
+        reconcile_with(&mut f, Admission::Enabled).unwrap();
     }
     #[test]
     fn already_disabled_is_revalidated_and_quiesced() {

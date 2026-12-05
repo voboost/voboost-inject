@@ -1352,7 +1352,7 @@ impl Directory {
         file.metadata()
     }
 
-    fn try_clone(&self) -> io::Result<Self> {
+    pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             file: self.file.try_clone()?,
         })

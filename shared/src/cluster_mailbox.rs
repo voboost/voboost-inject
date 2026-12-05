@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use voboost_contract::{
     cluster::{self, DeliveryState, DesiredAgent, Receipt, Request},
-    cluster_wire::{self, Transport, WireFile},
+    cluster_wire::{self, WireFile},
 };
+pub use voboost_contract::domain_core::qnx_pairing::Provision;
 
 pub const INITIAL_MAILBOX: &[u8] = b"{\"schemaVersion\":1,\"initializing\":true}\n";
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
@@ -18,49 +19,6 @@ fn raw32(text: &str) -> Result<[u8; 32]> {
         .map_err(|_| "device public key must be raw32".into())
 }
 
-/// Provisioned only by the root installer/operator. No app request accepts these fields.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Provision {
-    pub schema_version: u32,
-    pub pair_id: String,
-    pub authority_epoch: String,
-    pub android_public_key: String,
-    pub qnx_public_key: String,
-    pub transport: Transport,
-}
-impl Provision {
-    pub fn validate(&self) -> Result<()> {
-        if self.schema_version != 1
-            || ![
-                &self.pair_id,
-                &self.authority_epoch,
-                &self.android_public_key,
-                &self.qnx_public_key,
-            ]
-            .iter()
-            .all(|s| voboost_contract::release::lower_hash(s))
-            || self.android_public_key == self.qnx_public_key
-        {
-            return Err("invalid explicit Cluster pairing".into());
-        }
-        VerifyingKey::from_bytes(&raw32(&self.android_public_key)?)
-            .map_err(|_| "invalid Android desired authority key")?;
-        VerifyingKey::from_bytes(&raw32(&self.qnx_public_key)?)
-            .map_err(|_| "invalid QNX receipt authority key")?;
-        self.transport.validate()
-    }
-    /// Enforce separation from all four product signing roles supplied by the caller.
-    pub fn validate_roles(&self, roles: &[&[u8; 32]; 4]) -> Result<()> {
-        self.validate()?;
-        let android = raw32(&self.android_public_key)?;
-        let qnx = raw32(&self.qnx_public_key)?;
-        if roles.iter().any(|role| **role == android || **role == qnx) {
-            return Err("device and release authorities must be distinct".into());
-        }
-        Ok(())
-    }
-}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Lease {
@@ -202,6 +160,79 @@ pub fn read_signed_request(
         return Err("signed Cluster request pairing differs".into());
     }
     Ok(Some((request, signed)))
+}
+
+/// Verify the device-owned final receipt while the Android runtime is retained.
+pub fn verified_uninstall_absence(root: &std::path::Path) -> Result<bool> {
+    use crate::secure_fs::Directory;
+    use std::io::ErrorKind;
+
+    let product = Directory::open(root).map_err(|error| error.to_string())?;
+    let owner = unsafe { libc::geteuid() };
+    let group = unsafe { libc::getegid() };
+    product
+        .validate_owner_not_writable(owner, group)
+        .map_err(|error| error.to_string())?;
+    let cluster = match product.open_child("cluster") {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.to_string()),
+    };
+    cluster
+        .validate_owner_mode(owner, group, 0o700)
+        .map_err(|error| error.to_string())?;
+    let provision = match cluster.read_trusted("provision.json", 16 * 1024, 0o600) {
+        Ok(bytes) => {
+            let provision: Provision = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("parse retained Cluster pairing: {error}"))?;
+            provision.validate()?;
+            provision
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            for member in [
+                "device-signing.seed",
+                "transport.p12",
+                "request.vbc",
+                "uninstall-report.vbc",
+                "uninstall-provisional-report.vbc",
+                "uninstall-final-report.vbc",
+                "uninstall-authority.json",
+                "uninstall-delivery-owner.json",
+            ] {
+                if cluster
+                    .entry_exists(member)
+                    .map_err(|error| error.to_string())?
+                {
+                    return Err("retained Cluster authority lacks its pairing".into());
+                }
+            }
+            return Ok(true);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let bytes = cluster
+        .read_trusted("request.vbc", 65536, 0o600)
+        .map_err(|error| format!("read retained Cluster removal request: {error}"))?;
+    let android_key = VerifyingKey::from_bytes(&raw32(&provision.android_public_key)?)
+        .map_err(|_| "invalid Android removal authority")?;
+    let request = Request::verify(&bytes, &android_key)?;
+    if request.kind != cluster::RequestKind::Uninstall
+        || request.pair_id != provision.pair_id
+        || request.authority_epoch != provision.authority_epoch
+    {
+        return Err("retained Cluster request differs from the paired removal".into());
+    }
+    let receipt = match cluster.read_trusted("uninstall-final-report.vbc", 65536, 0o600) {
+        Ok(receipt) => receipt,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let qnx_key = VerifyingKey::from_bytes(&raw32(&provision.qnx_public_key)?)
+        .map_err(|_| "invalid native absence authority")?;
+    voboost_contract::domain_core::domain_operation::verify_qnx_absence(
+        &receipt, &qnx_key, &request,
+    )?;
+    Ok(true)
 }
 
 /// Reject a product mutation when Cluster uninstall owns the durable mailbox.

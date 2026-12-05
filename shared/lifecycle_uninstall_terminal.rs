@@ -1,4 +1,5 @@
 use super::*;
+use voboost_contract::domain_core::qnx_pairing::INSTALL_RECOVERY_DIRECTORY;
 
 pub(super) const TERMINAL_ROOT_CONTROL_FILES: [&str; 2] = ["operation.json", "operation.lock"];
 
@@ -241,6 +242,7 @@ pub(super) fn prepare_uninstall_successor_root(
     if root.dev() != expected.zone_dev || root.ino() != expected.zone_ino {
         return Err("uninstall successor root-zone identity changed".to_string());
     }
+    retire_install_recovery(&directories.root, &root, expected.transaction_id.as_bytes())?;
     remove_directory_entries_except(
         &directories.root,
         root.dev(),
@@ -260,6 +262,71 @@ pub(super) fn prepare_uninstall_successor_root(
         ]
     {
         return Err("uninstall successor root shape is not exact".to_string());
+    }
+    Ok(())
+}
+
+fn retire_install_recovery(
+    root: &File,
+    root_metadata: &fs::Metadata,
+    transaction_name: &[u8],
+) -> Result<(), String> {
+    let recovery = openat_directory_nofollow(root, b"recovery", "uninstall recovery root")?;
+    require_private_recovery_directory(&recovery, root_metadata, "uninstall recovery root")?;
+    let handoff = INSTALL_RECOVERY_DIRECTORY.as_bytes();
+    let names = directory_entry_names(&recovery, "uninstall recovery root")?;
+    if !names.iter().any(|name| name == transaction_name)
+        || names
+            .iter()
+            .any(|name| name != transaction_name && name != handoff)
+    {
+        return Err("uninstall recovery root contains unexpected members".to_string());
+    }
+    let transaction = openat_directory_nofollow(
+        &recovery,
+        transaction_name,
+        "uninstall recovery transaction",
+    )?;
+    require_private_recovery_directory(
+        &transaction,
+        root_metadata,
+        "uninstall recovery transaction",
+    )?;
+    require_no_pending_cluster_recovery(&directory_entry_names(
+        &transaction,
+        "uninstall recovery transaction",
+    )?)?;
+    if names.iter().any(|name| name == handoff) {
+        let directory = openat_directory_nofollow(&recovery, handoff, "Cluster install recovery")?;
+        require_private_recovery_directory(&directory, root_metadata, "Cluster install recovery")?;
+        let mut visited = 0;
+        remove_tree_member_at(&recovery, handoff, root_metadata.dev(), &mut visited)?;
+        recovery.sync_all().map_err(|error| {
+            format!("fsync uninstall recovery after Cluster handoff removal: {error}")
+        })?;
+    }
+    if directory_entry_names(&recovery, "uninstall recovery root")? != [transaction_name] {
+        return Err("uninstall recovery root changed during preparation".to_string());
+    }
+    Ok(())
+}
+
+fn require_private_recovery_directory(
+    directory: &File,
+    root: &fs::Metadata,
+    label: &str,
+) -> Result<(), String> {
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("fstat {label}: {error}"))?;
+    if metadata.dev() != root.dev()
+        || metadata.uid() != root.uid()
+        || metadata.gid() != root.gid()
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(format!(
+            "{label} is not a private directory on the root-zone device"
+        ));
     }
     Ok(())
 }
