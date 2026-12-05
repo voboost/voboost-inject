@@ -16,6 +16,16 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      # LSPlant pins two test-only submodules (test/src/main/jni/external/lsparself and
+      # lsprism) to private LSPosed repositories that no token can clone. Keep the recursive
+      # checkout and `make init` on the exact build sources by marking just those two as
+      # update=none for every git process of the job; the build never reads third_party/lsplant/test.
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: submodule.test/src/main/jni/external/lsparself.update
+      GIT_CONFIG_VALUE_0: 'none'
+      GIT_CONFIG_KEY_1: submodule.test/src/main/jni/external/lsprism.update
+      GIT_CONFIG_VALUE_1: 'none'
     steps:
       - name: Checkout source with pinned submodules
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
