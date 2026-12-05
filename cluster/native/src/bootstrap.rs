@@ -176,6 +176,8 @@ fn probe_startup_dependencies() -> Result<()> {
             "FT_New_Memory_Face",
             "_ZN5kanzi4Node13lookupNodeRawEN5boost17basic_string_viewIcSt11char_traitsIcEEE",
             "_ZNK5kanzi4Node10isAttachedEv",
+            // Theme-root build of the stock Point, interposed for the Minimalist scene delivery.
+            "_Z28kzuPrefabTemplateInstantiatePN5kanzi14PrefabTemplateEN5boost17basic_string_viewIcSt11char_traitsIcEEE",
         ],
     )
 }

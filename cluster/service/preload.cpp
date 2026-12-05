@@ -30,7 +30,7 @@ extern "C" void *vbc_gnu_exception_resume(void);
 extern "C" void vbc_controller_font_loaded(const unsigned char *,size_t,
                                            const unsigned char *,size_t,int,uint32_t);
 extern "C" void vbc_controller_frame(void);
-extern "C" int vbc_controller_pw_pending(void);
+extern "C" int vbc_controller_ui_pending(void);
 extern "C" int vbc_submit_ui_task(void (*)());
 extern "C" int vbc_controller_data(void *,void *,void *,uint32_t);
 static VbcUiRoot ui_root{};
@@ -261,17 +261,17 @@ extern "C" void vbc_engine_update() {
     }
 
 }
-static unsigned pw_task_pending;
-static void apply_pw_on_ui() {
+static unsigned ui_task_pending;
+static void apply_on_ui() {
     static unsigned wrong_owner_reported;
-    __atomic_store_n(&pw_task_pending, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ui_task_pending, 0, __ATOMIC_RELEASE);
     const unsigned thread = pthread_self();
-    if (!vbc_controller_pw_pending()) {
+    if (!vbc_controller_ui_pending()) {
         return;
     }
     if (!ui_frame.enter_dispatched(thread)) {
         if (!__atomic_exchange_n(&wrong_owner_reported, 1, __ATOMIC_ACQ_REL)) {
-            vbc_emit_diagnostic(1, "Pedestrian warning UI callback differs from its established owner");
+            vbc_emit_diagnostic(1, "OEM UI dispatcher callback differs from its established owner");
         }
         return;
     }
@@ -280,15 +280,28 @@ static void apply_pw_on_ui() {
     ui_frame.leave(thread, false);
 }
 
-extern "C" int vbc_host_schedule_pw_frame() {
-    if (__atomic_exchange_n(&pw_task_pending, 1, __ATOMIC_ACQ_REL)) {
+extern "C" int vbc_host_schedule_ui_frame() {
+    if (__atomic_exchange_n(&ui_task_pending, 1, __ATOMIC_ACQ_REL)) {
         return 1;
     }
-    const int submitted = vbc_submit_ui_task(apply_pw_on_ui);
+    const int submitted = vbc_submit_ui_task(apply_on_ui);
     if (submitted != 1) {
-        __atomic_store_n(&pw_task_pending, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&ui_task_pending, 0, __ATOMIC_RELEASE);
     }
     return submitted;
+}
+// The OEM theme-root build runs on the Kanzi thread like an engine update
+// (ui_dispatch.cpp). Enter its owning UI frame for the synchronous delivery and
+// restore the enclosing state afterwards; 0 refuses a foreign thread.
+extern "C" int vbc_ui_frame_scope_enter() {
+    const unsigned current=pthread_self();
+    const bool previous=ui_frame.ready(current);
+    return ui_frame.enter(current)?(previous?2:1):0;
+}
+extern "C" void vbc_ui_frame_scope_leave(int scope) {
+    if(scope) {
+        ui_frame.leave(pthread_self(),scope==2);
+    }
 }
 extern "C" void vbc_gauge_data(void *input,void *output,uint32_t size) {
     static void *original=vbc_host_resolve(ENGINE,DATA);

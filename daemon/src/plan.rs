@@ -1398,6 +1398,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cluster_section_preserves_the_minimalist_selection_while_closed() {
+        let mut generation = settings_generation();
+        let id = "cluster-theme-minimalist";
+        let agent = &mut generation.catalog.agents[1];
+        agent.id = id.into();
+        agent.category = Some("interface".into());
+        generation.selection.selected_agent_ids = vec!["settings".into(), id.into()];
+        generation
+            .selection
+            .receipt
+            .agents
+            .iter_mut()
+            .find(|choice| choice.id == "forced-ev")
+            .unwrap()
+            .id = id.into();
+
+        let mut defaults = Plan::initial_defaults(&generation);
+        let row = defaults
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert!(!row.enabled);
+        row.enabled = true;
+        let mut document: Value =
+            serde_json::from_slice(&canonical_bytes(&defaults).unwrap()).unwrap();
+        document["groups"]["interface"] = true.into();
+
+        let mut missing_cluster = document.clone();
+        missing_cluster["groups"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cluster");
+        let plan = validate(&generation, &serde_json::to_vec(&missing_cluster).unwrap());
+        assert!(plan.valid);
+        let choice = plan.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert!(choice.enabled);
+        assert!(!plan.selected(choice));
+        assert_eq!(
+            plan.profile(&generation).groups.get(&Group::Cluster),
+            Some(&false)
+        );
+
+        for enabled in [false, true, false] {
+            document["groups"]["cluster"] = enabled.into();
+            let plan = validate(&generation, &serde_json::to_vec(&document).unwrap());
+            assert!(plan.valid);
+            let choice = plan.entries.iter().find(|entry| entry.id == id).unwrap();
+            assert!(choice.enabled);
+            assert_eq!(plan.selected(choice), enabled);
+            let profile = serde_json::to_value(plan.profile(&generation)).unwrap();
+            assert_eq!(profile["groups"]["cluster"], enabled);
+            assert_eq!(profile["entries"][0]["group"], "cluster");
+        }
+    }
+
+    #[test]
     fn section_off_keeps_a_selected_row_but_only_the_open_section_allows_injection() {
         let generation = settings_generation();
         let mut defaults = Plan::initial_defaults(&generation);

@@ -85,6 +85,7 @@ impl Group {
         match id {
             "i18n-en" | "keyboard-en" => Self::EnglishLocalization,
             "i18n-ru" | "keyboard-ru" | "font-cyrillic" => Self::RussianLocalization,
+            "cluster-theme-minimalist" => Self::Cluster,
             "settings-engineering-menu" | "login-activation-skip" => Self::System,
             "media-apps"
             | "media-popup-external-apps"

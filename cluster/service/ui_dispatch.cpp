@@ -84,3 +84,100 @@ extern "C" int vbc_submit_ui_task(Callback callback) noexcept {
         return -1;
     }
 }
+
+extern "C" int vbc_controller_scene_wanted(void);
+extern "C" void vbc_controller_scene_root(void *object, void *owner);
+// The owning UI frame of the implant, published by preload.cpp.
+extern "C" int vbc_ui_frame_scope_enter(void);
+extern "C" void vbc_ui_frame_scope_leave(int scope);
+
+namespace {
+constexpr char kanzi_library[]   = "/lib64/libkzcoreui.so";
+constexpr char themmgr_library[] = "/lib64/libappthemmgr.so.0.1";
+// The asm label needs a string literal: the OEM mangled name of the interposed entry.
+#define VBC_KANZI_INSTANTIATE                                                                        \
+    "_Z28kzuPrefabTemplateInstantiatePN5kanzi14PrefabTemplateEN5boost17basic_string_viewIcSt11char_traitsIcEEE"
+constexpr char instantiate_name[] = VBC_KANZI_INSTANTIATE;
+constexpr char   gettheme_name[] = "_ZN10Appthemmgr8getThemeEPv";
+// Appthemmgr::getTheme copies this many bytes of the OEM display-theme record.
+constexpr size_t theme_record = 196;
+
+// One built root is delivered at a time: agent code may make Kanzi instantiate
+// nested prefabs, which must not re-enter the delivery.
+unsigned delivering;
+} // namespace
+
+// The interposer is exported under the OEM name and must keep external linkage:
+// its parameter and result types therefore live in a named namespace.
+namespace vbc {
+// boost::basic_string_view<char>: data and length in registers.
+struct KanziStringView {
+    const char *data;
+    size_t      size;
+};
+
+// kanzi::NodeSharedPtr. The nontrivial destructor forces the AArch64 indirect
+// result (x8) that the OEM Point expects from kzuPrefabTemplateInstantiate.
+struct KanziShared {
+    void *object;
+    void *owner;
+    ~KanziShared() {}
+};
+static_assert(sizeof(KanziShared) == 2 * sizeof(void *));
+} // namespace vbc
+
+// Read-only stock selector of the Point process, the same record its own
+// dataPrepare() reads: only display 1 is the raised Minimalist. The OEM call
+// may raise, so it runs inside its own try block.
+extern "C" int vbc_kanzi_raised_minimalist() noexcept {
+    using GetTheme = void (*)(void *);
+    static void *symbol;
+    const auto get_theme =
+        reinterpret_cast<GetTheme>(resolve_ready(&symbol, themmgr_library, gettheme_name));
+    if (!get_theme) {
+        return 0;
+    }
+    try {
+        alignas(alignof(void *)) unsigned char record[theme_record];
+        get_theme(record);
+        unsigned id = 0;
+        __builtin_memcpy(&id, record, sizeof(id));
+        return id == 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// OEM interposer. The stock Point builds every theme root through this entry and
+// attaches the root only afterwards, so a root handed over here reaches the
+// agent before its first frame. The stock tree is returned untouched unless the
+// Minimalist agent is enabled in the accepted plan and the stock display is 1.
+// The interposer is reached only through the dynamic symbol table.
+__attribute__((used)) vbc::KanziShared vbc_kanzi_instantiate(void *prefab, vbc::KanziStringView name)
+    __asm__ (VBC_KANZI_INSTANTIATE);
+__attribute__((used)) vbc::KanziShared vbc_kanzi_instantiate(void *prefab,
+                                                            vbc::KanziStringView name) {
+    using Original = vbc::KanziShared (*)(void *, vbc::KanziStringView);
+    static Original original = nullptr;
+    if (!original) {
+        original = reinterpret_cast<Original>(vbc_host_resolve(kanzi_library, instantiate_name));
+    }
+    if (!original ||
+        reinterpret_cast<void *>(original) == reinterpret_cast<void *>(vbc_kanzi_instantiate)) {
+        // Kanzi returns an empty NodeSharedPtr for a missing prefab.
+        return {};
+    }
+    vbc::KanziShared result = original(prefab, name);
+    if (!result.object || !result.owner || __atomic_exchange_n(&delivering, 1, __ATOMIC_ACQ_REL)) {
+        return result;
+    }
+    if (vbc_controller_scene_wanted() && vbc_kanzi_raised_minimalist()) {
+        const int scope = vbc_ui_frame_scope_enter();
+        if (scope) {
+            vbc_controller_scene_root(result.object, result.owner);
+            vbc_ui_frame_scope_leave(scope);
+        }
+    }
+    __atomic_store_n(&delivering, 0, __ATOMIC_RELEASE);
+    return result;
+}

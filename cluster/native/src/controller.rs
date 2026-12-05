@@ -219,6 +219,56 @@ static UI: UiCell = UiCell(UnsafeCell::new(Ui {
 static STOPPED: AtomicBool = AtomicBool::new(true);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static VEHICLE_DRIVE_PEDESTRIAN_WARNING_HIDE_ICON: AtomicBool = AtomicBool::new(false);
+// Second export of the cluster-theme-minimalist module (vbc_native_agent_scene_root_v1):
+// void (*)(Node *object, void *control). The implant hands over a theme root that
+// the stock Point has just built for display 1 and attaches only afterwards, so
+// the module edits the right block before the first frame of that root. The entry
+// is published only by an accepted plan that enables the module, and withdrawn
+// with OFF, Stop and every runtime replacement; nothing is scheduled at idle.
+type SceneRoot = unsafe extern "C" fn(*mut c_void, *mut c_void);
+static SCENE: Spin<Option<SceneRoot>> = Spin::new(None);
+
+fn scene_entry(plan: &Plan) -> Option<SceneRoot> {
+    scene_entry_with(plan, |library, symbol| unsafe {
+        vbc_host_resolve(library, symbol)
+    })
+}
+
+fn scene_entry_with(
+    plan: &Plan,
+    resolve: impl FnOnce(*const c_char, *const c_char) -> *mut c_void,
+) -> Option<SceneRoot> {
+    let module = plan
+        .modules
+        .iter()
+        .find(|module| module.enabled && module.id.to_bytes() == b"cluster-theme-minimalist")?;
+    let symbol = c("vbc_native_agent_scene_root_v1").ok()?;
+    // # Safety
+    // The runtime loaded this exact authorized file through the same resolver; the
+    // export has the single function type declared above.
+    let entry = resolve(module.file.as_ptr(), symbol.as_ptr());
+    (!entry.is_null()).then(|| unsafe { core::mem::transmute::<*mut c_void, SceneRoot>(entry) })
+}
+
+#[no_mangle]
+pub extern "C" fn vbc_controller_scene_wanted() -> i32 {
+    i32::from(SCENE.take(|scene| scene.is_some()).unwrap_or(false))
+}
+
+/// # Safety
+/// Called by the implant interposer on the Kanzi UI thread inside its owning UI
+/// frame, with the borrowed object and control block of the OEM NodeSharedPtr.
+#[no_mangle]
+pub unsafe extern "C" fn vbc_controller_scene_root(object: *mut c_void, owner: *mut c_void) {
+    if object.is_null() || owner.is_null() {
+        return;
+    }
+    if let Some(Some(root)) = SCENE.take(|scene| *scene) {
+        // # Safety
+        // The callee is the module export typed above and runs on this thread.
+        unsafe { root(object, owner) };
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn vbc_vehicle_drive_pedestrian_warning_hide_icon() -> i32 {
@@ -230,7 +280,7 @@ extern "C" {
     fn vbc_host_clock() -> u64;
     fn vbc_host_log(message: *const c_char);
     fn vbc_host_ui_ready() -> i32;
-    fn vbc_host_schedule_pw_frame() -> i32;
+    fn vbc_host_schedule_ui_frame() -> i32;
 }
 #[cfg(not(target_os = "nto"))]
 unsafe extern "C" fn vbc_host_resolve(
@@ -624,6 +674,8 @@ unsafe fn apply(plan: Plan) -> Result<()> {
         publish_locale(plan.global_locale.as_ref(), plan.global_locale_deadline_ms)?;
         return Ok(());
     }
+    // Resolved before the plan is consumed; published only after the runtime accepted it.
+    let scene = scene_entry(&plan);
     let generation = plan.generation.to_str().map_err(|_| "generation string")?;
     let ui = &mut *UI.0.get();
     let mut runtime = RUNTIME.load(Ordering::Acquire);
@@ -634,6 +686,8 @@ unsafe fn apply(plan: Plan) -> Result<()> {
                 return Err("old-runtime-reload-required".into());
             }
             RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
+            // The stopped runtime unloaded every module: no scene entry survives it.
+            SCENE.with(|scene| *scene = None);
         }
         resources::publish(plan.packs)?;
         let library = libc::dlopen(plan.runtime.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -727,23 +781,56 @@ unsafe fn apply(plan: Plan) -> Result<()> {
     if runtime.apply.ok_or("runtime desired absent")?(&desired) != 0 {
         return Err("runtime desired rejected".into());
     }
+    // Only an accepted plan publishes the scene entry: OFF withdraws it at once,
+    // so a root built afterwards stays stock until the module is stopped.
+    SCENE.with(|s| *s = scene);
     let _ = plan.process;
     Ok(())
 }
-
-fn includes_pw(plan: &Plan) -> bool {
-    plan.modules
+#[cfg(any(target_os = "nto", test))]
+fn needs_minimalist_exception_provider(agents: &[DesiredAgent]) -> bool {
+    agents
         .iter()
-        .any(|module| module.id.to_bytes() == b"vehicle-drive-pedestrian-warning")
+        .any(|agent| agent.enabled && agent.id == "cluster-theme-minimalist")
 }
 
-fn schedule_pw_frame() {
+fn prepare_minimalist_exception_provider(authority: &Authority) {
+    #[cfg(target_os = "nto")]
+    if authority
+        .desired
+        .as_ref()
+        .is_some_and(|desired| needs_minimalist_exception_provider(&desired.agents))
+    {
+        static DIAGNOSTIC: Spin<crate::diagnostic_log::Transition> =
+            Spin::new(crate::diagnostic_log::Transition::new());
+        let result = crate::elf::local_provider::prepare_shared_exception_provider();
+        DIAGNOSTIC.with(|log| {
+            log.observe(
+                "cluster-theme-minimalist",
+                "OEM exception provider",
+                &result,
+            )
+        });
+    }
+    #[cfg(not(target_os = "nto"))]
+    let _ = authority;
+}
+
+fn revision_changed(snapshot: Option<&Snapshot>, plan: &Plan) -> bool {
+    snapshot.is_none_or(|snapshot| {
+        snapshot.revision != plan.revision
+            || snapshot.generation.as_deref() != plan.generation.to_str().ok()
+            || snapshot.sha256.as_str() != plan.desired.to_str().unwrap_or("")
+    })
+}
+
+fn schedule_ui_frame() {
     #[cfg(target_os = "nto")]
     {
         static SCHEDULE: Spin<crate::diagnostic_log::Transition> =
             Spin::new(crate::diagnostic_log::Transition::new());
         static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        if vbc_controller_pw_pending() == 0 {
+        if vbc_controller_ui_pending() == 0 {
             return;
         }
         let Some(now) = crate::engine::monotonic_ms() else {
@@ -764,29 +851,44 @@ fn schedule_pw_frame() {
         }
         let result =
             crate::elf::local_provider::prepare_shared_exception_provider().and_then(|_| {
-                match unsafe { vbc_host_schedule_pw_frame() } {
+                match unsafe { vbc_host_schedule_ui_frame() } {
                     1 => Ok(()),
                     0 => Err("Kanzi task dispatcher not ready".into()),
                     -2 => Err("Kanzi UI dispatcher entrypoints unavailable".into()),
                     -3 => Err("Kanzi application domain unavailable".into()),
                     -4 => Err("Kanzi UI task queue unavailable".into()),
-                    _ => Err("Kanzi rejected the pedestrian warning task".into()),
+                    _ => Err("Kanzi rejected the requested UI task".into()),
                 }
             });
-        SCHEDULE.with(|log| log.observe("controller-frame", "PW UI scheduling", &result));
+        SCHEDULE.with(|log| log.observe("controller-frame", "OEM UI scheduling", &result));
     }
 }
 
 #[no_mangle]
-pub extern "C" fn vbc_controller_pw_pending() -> i32 {
+pub extern "C" fn vbc_controller_ui_pending() -> i32 {
     let pending = SHARED.take(|shared| match &shared.pending {
-        Some(Command::Apply(plan)) => includes_pw(plan),
-        Some(Command::Stop) => shared.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .rows
+        Some(Command::Apply(plan)) => {
+            plan.modules
                 .iter()
-                .any(|row| row.id == "vehicle-drive-pedestrian-warning" && row.process.is_some())
+                .any(|module| match module.id.to_bytes() {
+                    b"vehicle-drive-pedestrian-warning" => true,
+                    // Point's ordinary engine update is not a delivery guarantee. OFF
+                    // must reach the same OEM thread as ON; don't dispatch duplicate polls.
+                    b"cluster-theme-minimalist" => revision_changed(shared.snapshot.as_ref(), plan),
+                    _ => false,
+                })
+        }
+        Some(Command::Stop) => shared.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.rows.iter().any(|row| {
+                row.process.is_some()
+                    && matches!(
+                        row.id.as_str(),
+                        "vehicle-drive-pedestrian-warning" | "cluster-theme-minimalist"
+                    )
+            })
         }),
+        // Idle: nothing is scheduled. A stock theme-root build reaches the agent
+        // through vbc_controller_scene_root without a dispatcher task.
         None => false,
     });
     i32::from(pending.unwrap_or(false))
@@ -805,13 +907,7 @@ pub unsafe extern "C" fn vbc_controller_frame() {
         let result = match command {
             Command::Apply(plan) => {
                 let revision = plan.revision;
-                let changed = SHARED.with(|s| {
-                    s.snapshot.as_ref().is_none_or(|snapshot| {
-                        snapshot.revision != revision
-                            || snapshot.generation.as_deref() != plan.generation.to_str().ok()
-                            || snapshot.sha256.as_str() != plan.desired.to_str().unwrap_or("")
-                    })
-                });
+                let changed = SHARED.with(|s| revision_changed(s.snapshot.as_ref(), &plan));
                 let result = apply(*plan);
                 if changed {
                     let revision = format!("{revision}");
@@ -838,6 +934,7 @@ pub unsafe extern "C" fn vbc_controller_frame() {
                         Err("native-stop-reload-required".into())
                     } else {
                         RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
+                        SCENE.with(|scene| *scene = None);
                         STOPPED.store(true, Ordering::Release);
                         (*UI.0.get()).generation = None;
                         Ok(())
@@ -1070,7 +1167,7 @@ fn session(
     )?;
     let mut sequence = 1;
     loop {
-        schedule_pw_frame();
+        schedule_ui_frame();
         let request = Message::open(
             &crate::net::read_frame(fd)?,
             &secret,
@@ -1107,6 +1204,7 @@ fn session(
                 }
                 let authority = cached.as_mut().ok_or("IPC generation unavailable")?;
                 receive_agent_state(authority, desired_revision, desired_sha256, agents)?;
+                prepare_minimalist_exception_provider(authority);
                 crate::controller_pw::revoke();
                 let mut plan = plan(authority, process)?;
                 let hide_icon = authority.desired.as_ref().is_some_and(|desired| {
@@ -1125,24 +1223,22 @@ fn session(
                         .is_some_and(|now| now <= global_locale_deadline_ms)
                 });
                 plan.global_locale_deadline_ms = global_locale_deadline_ms;
-                let schedule = SHARED.with(|s| {
-                    let changed = s.snapshot.as_ref().is_none_or(|snapshot| {
-                        snapshot.revision != plan.revision
-                            || snapshot.generation.as_deref() != plan.generation.to_str().ok()
-                            || snapshot.sha256.as_str() != plan.desired.to_str().unwrap_or("")
-                    });
-                    let schedule = changed && includes_pw(&plan);
+                let changed = SHARED.with(|s| {
+                    let changed = revision_changed(s.snapshot.as_ref(), &plan);
                     s.pending = Some(Command::Apply(Box::new(plan)));
-                    schedule
+                    changed
                 });
-                if schedule {
+                if changed && vbc_controller_ui_pending() != 0 {
                     crate::diagnostic_log::emit(
                         "debug",
                         "agent-dispatch",
                         "desired state queued for OEM UI",
-                        &[],
+                        &[
+                            ("executable", &config.expected_executable),
+                            ("revision", &format!("{desired_revision}")),
+                        ],
                     );
-                    schedule_pw_frame();
+                    schedule_ui_frame();
                 }
             }
             Body::PwLive { proof, deadline_ms } => {
@@ -1167,11 +1263,16 @@ fn session(
                     s.stop_pending = true;
                     s.pending = Some(Command::Stop);
                 });
-                if vbc_controller_pw_pending() != 0 {
-                    schedule_pw_frame();
+                if vbc_controller_ui_pending() != 0 {
+                    schedule_ui_frame();
                 }
             }
-            Body::Observe {} => crate::pw_storage_host::retry(),
+            Body::Observe {} => {
+                if let Some(authority) = cached.as_ref() {
+                    prepare_minimalist_exception_provider(authority);
+                }
+                crate::pw_storage_host::retry();
+            }
             _ => return Err("unexpected startup IPC body".into()),
         }
         crate::net::write_frame(
@@ -1337,8 +1438,8 @@ impl Worker {
         });
         let mut cached = None;
         loop {
-            if vbc_controller_pw_pending() != 0 {
-                schedule_pw_frame();
+            if vbc_controller_ui_pending() != 0 {
+                schedule_ui_frame();
                 if !crate::net::listener_ready(listener.0, 200)? {
                     continue;
                 }
@@ -1853,6 +1954,330 @@ mod tests {
         assert!(reported.rows.iter().all(|row| {
             row.state == ObservedState::Applied && row.process.as_ref() == Some(&owner)
         }));
+    }
+
+    #[test]
+    fn only_enabled_minimalist_requests_its_exception_provider() {
+        let mut desired = DesiredAgent {
+            id: "cluster-theme-minimalist".into(),
+            enabled: false,
+            options: BTreeMap::new(),
+        };
+        assert!(!needs_minimalist_exception_provider(core::slice::from_ref(
+            &desired
+        )));
+        desired.enabled = true;
+        assert!(needs_minimalist_exception_provider(core::slice::from_ref(
+            &desired
+        )));
+        desired.id = "font-cyrillic".into();
+        assert!(!needs_minimalist_exception_provider(core::slice::from_ref(
+            &desired
+        )));
+    }
+
+    #[test]
+    fn point_dispatch_reconciles_on_and_off_without_engine_update() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        const ID: &str = "cluster-theme-minimalist";
+        static COMPACT: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn accept(desired: *const sdk::Desired) -> i32 {
+            let desired = &*desired;
+            assert_eq!(desired.count, 1);
+            COMPACT.store((*desired.modules).enabled == 1, Ordering::Release);
+            0
+        }
+        let runtime = sdk::Runtime {
+            abi: 2,
+            size: core::mem::size_of::<sdk::Runtime>() as u32,
+            initialize: None,
+            apply: Some(accept),
+            init: None,
+            update: None,
+            data: None,
+            stop: None,
+        };
+        let owner = ProcessIdentity {
+            pid: 42,
+            birth_identity: "1".repeat(64),
+            executable_sha256: "2".repeat(64),
+            endpoint_epoch: "3".repeat(64),
+            lifecycle_generation: 1,
+            supervisor: None,
+        };
+        let generation = "4".repeat(64);
+        let row = ObservedAgent {
+            id: ID.into(),
+            target_process: "point".into(),
+            state: ObservedState::Disabled,
+            reason: "module inactive".into(),
+            process: Some(owner.clone()),
+        };
+        SHARED.with(|shared| {
+            shared.snapshot = Some(Snapshot {
+                generation: Some(generation.clone()),
+                revision: 1,
+                sha256: "5".repeat(64),
+                rows: vec![row.clone()],
+            });
+        });
+        RUNTIME.store(
+            (&runtime as *const sdk::Runtime).cast_mut(),
+            Ordering::Release,
+        );
+        unsafe { (*UI.0.get()).generation = Some(generation.clone()) };
+        for (revision, enabled, digest) in [(2, true, "6"), (3, false, "7")] {
+            let plan = Plan {
+                packs: resources::Prepared::empty(),
+                global_locale: None,
+                global_locale_deadline_ms: 0,
+                catalog: c(&"8".repeat(64)).unwrap(),
+                generation: c(&generation).unwrap(),
+                desired: c(&digest.repeat(64)).unwrap(),
+                revision,
+                runtime: c("/not-used-for-same-generation.so").unwrap(),
+                modules: vec![Module {
+                    id: c(ID).unwrap(),
+                    file: c("/minimalist.so").unwrap(),
+                    entry: c("vbc_native_agent_v3").unwrap(),
+                    configuration: Vec::new(),
+                    options: Vec::new(),
+                    enabled,
+                }],
+                rows: vec![row.clone()],
+                process: owner.clone(),
+            };
+            SHARED.with(|s| s.pending = Some(Command::Apply(Box::new(plan))));
+            // Model delivery solely through the dispatcher, with no original update callback.
+            if vbc_controller_ui_pending() != 0 {
+                unsafe { vbc_controller_frame() };
+            }
+            SHARED.with(|s| {
+                let snapshot = s.snapshot.as_ref().unwrap();
+                assert_eq!(snapshot.revision, revision);
+                assert_eq!(snapshot.rows[0].process.as_ref(), Some(&owner));
+            });
+            assert_eq!(COMPACT.load(Ordering::Acquire), enabled);
+        }
+        SHARED.with(|s| s.snapshot = None);
+        RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
+        unsafe { (*UI.0.get()).generation = None };
+    }
+
+    // Scene-root delivery: the stock Point builds a theme root synchronously and the
+    // implant hands it over before the first frame. The host model installs the
+    // module export directly; the real resolution is the QNX export of the module.
+    static ROOT_CALLS: AtomicU64 = AtomicU64::new(0);
+    static ROOT_OBJECT: AtomicU64 = AtomicU64::new(0);
+    unsafe extern "C" fn scene_root(object: *mut c_void, owner: *mut c_void) {
+        ROOT_CALLS.fetch_add(1, Ordering::SeqCst);
+        ROOT_OBJECT.store(
+            object as usize as u64 * 1000 + owner as usize as u64,
+            Ordering::SeqCst,
+        );
+    }
+    fn scene_plan(revision: u64, enabled: bool, digest: &str) -> Plan {
+        let row = ObservedAgent {
+            id: "cluster-theme-minimalist".into(),
+            target_process: "point".into(),
+            state: ObservedState::Disabled,
+            reason: "module inactive".into(),
+            process: Some(ProcessIdentity {
+                pid: 42,
+                birth_identity: "1".repeat(64),
+                executable_sha256: "2".repeat(64),
+                endpoint_epoch: "3".repeat(64),
+                lifecycle_generation: 1,
+                supervisor: None,
+            }),
+        };
+        Plan {
+            packs: resources::Prepared::empty(),
+            global_locale: None,
+            global_locale_deadline_ms: 0,
+            catalog: c(&"8".repeat(64)).unwrap(),
+            generation: c(&"4".repeat(64)).unwrap(),
+            desired: c(&digest.repeat(64)).unwrap(),
+            revision,
+            runtime: c("/not-used-for-same-generation.so").unwrap(),
+            modules: vec![Module {
+                id: c("cluster-theme-minimalist").unwrap(),
+                file: c("/minimalist.so").unwrap(),
+                entry: c("vbc_native_agent_v3").unwrap(),
+                configuration: Vec::new(),
+                options: Vec::new(),
+                enabled,
+            }],
+            rows: vec![row],
+            process: ProcessIdentity {
+                pid: 42,
+                birth_identity: "1".repeat(64),
+                executable_sha256: "2".repeat(64),
+                endpoint_epoch: "3".repeat(64),
+                lifecycle_generation: 1,
+                supervisor: None,
+            },
+        }
+    }
+    static SCENE_ACCEPTED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn scene_accept(desired: *const sdk::Desired) -> i32 {
+        let desired = &*desired;
+        assert_eq!(desired.count, 1);
+        SCENE_ACCEPTED.store((*desired.modules).enabled == 1, Ordering::Release);
+        0
+    }
+    // The runtime outlives every helper: RUNTIME keeps its address.
+    static SCENE_RUNTIME: sdk::Runtime = sdk::Runtime {
+        abi: 2,
+        size: core::mem::size_of::<sdk::Runtime>() as u32,
+        initialize: None,
+        apply: Some(scene_accept),
+        init: None,
+        update: None,
+        data: None,
+        stop: Some(stop),
+    };
+    fn scene_installed(enabled: bool) {
+        SHARED.with(|shared| {
+            shared.pending = None;
+            shared.stop_pending = false;
+            shared.snapshot = Some(Snapshot {
+                generation: Some("4".repeat(64)),
+                revision: 1,
+                sha256: "5".repeat(64),
+                rows: vec![],
+            });
+        });
+        RUNTIME.store(
+            (&SCENE_RUNTIME as *const sdk::Runtime).cast_mut(),
+            Ordering::Release,
+        );
+        unsafe { (*UI.0.get()).generation = Some("4".repeat(64)) };
+        SCENE.with(|scene| *scene = None);
+        STOPPED.store(false, Ordering::Release);
+        // ON is delivered through the changed-revision branch like OFF.
+        SHARED.with(|shared| {
+            shared.pending = Some(Command::Apply(Box::new(scene_plan(
+                if enabled { 2 } else { 3 },
+                enabled,
+                if enabled { "6" } else { "7" },
+            ))))
+        });
+        // The queued command is consumed by the frame; a concurrent test may hold the
+        // shared spin for a moment, so the pending probe is not asserted here.
+        unsafe { vbc_controller_frame() };
+        assert!(SHARED.with(|s| s.pending.is_none()));
+    }
+    fn scene_released() {
+        SHARED.with(|s| {
+            s.pending = None;
+            s.snapshot = None;
+        });
+        RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
+        unsafe { (*UI.0.get()).generation = None };
+        SCENE.with(|scene| *scene = None);
+        STOPPED.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn scene_entry_is_the_enabled_minimalist_export_of_the_authorized_file() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut calls = 0;
+        let module_root = scene_root as usize;
+        let entry = scene_entry_with(&scene_plan(2, true, "6"), |library, symbol| {
+            calls += 1;
+            assert_eq!(
+                unsafe { core::ffi::CStr::from_ptr(library) }.to_bytes(),
+                b"/minimalist.so"
+            );
+            assert_eq!(
+                unsafe { core::ffi::CStr::from_ptr(symbol) }.to_bytes(),
+                b"vbc_native_agent_scene_root_v1"
+            );
+            module_root as *mut c_void
+        });
+        assert!(entry.is_some() && calls == 1);
+        // OFF never asks the resolver, and a module without the export is not published.
+        assert!(scene_entry_with(&scene_plan(3, false, "7"), |_, _| {
+            panic!("OFF must not resolve the scene entry")
+        })
+        .is_none());
+        assert!(
+            scene_entry_with(&scene_plan(2, true, "6"), |_, _| core::ptr::null_mut()).is_none()
+        );
+    }
+
+    #[test]
+    fn scene_root_reaches_the_module_only_while_enabled() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        ROOT_CALLS.store(0, Ordering::SeqCst);
+        // ON: the accepted plan publishes the entry of the module export.
+        scene_installed(true);
+        SCENE.with(|scene| *scene = Some(scene_root));
+        assert_ne!(vbc_controller_scene_wanted(), 0);
+        let object = 0x1000usize as *mut c_void;
+        let owner = 0x2000usize as *mut c_void;
+        unsafe { vbc_controller_scene_root(object, owner) };
+        assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ROOT_OBJECT.load(Ordering::SeqCst),
+            (0x1000 * 1000 + 0x2000) as u64
+        );
+        // A root without its control block is not delivered.
+        unsafe { vbc_controller_scene_root(object, core::ptr::null_mut()) };
+        unsafe { vbc_controller_scene_root(core::ptr::null_mut(), owner) };
+        assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 1);
+        // OFF withdraws the entry with the accepted revision: a root built afterwards
+        // stays stock and the module is not entered.
+        SCENE.with(|scene| *scene = Some(scene_root));
+        SHARED.with(|s| s.pending = Some(Command::Apply(Box::new(scene_plan(3, false, "7")))));
+        unsafe { vbc_controller_frame() };
+        assert_eq!(vbc_controller_scene_wanted(), 0);
+        unsafe { vbc_controller_scene_root(object, owner) };
+        assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 1);
+        // Stop ends the entry with the runtime.
+        SCENE.with(|scene| *scene = Some(scene_root));
+        SHARED.with(|s| {
+            s.stop_pending = true;
+            s.pending = Some(Command::Stop);
+        });
+        unsafe { vbc_controller_frame() };
+        assert_eq!(vbc_controller_scene_wanted(), 0);
+        unsafe { vbc_controller_scene_root(object, owner) };
+        assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 1);
+        SHARED.with(|s| s.stop_pending = false);
+        scene_released();
+    }
+
+    #[test]
+    fn an_enabled_module_without_the_export_publishes_nothing() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        ROOT_CALLS.store(0, Ordering::SeqCst);
+        // The host cannot load the module file: the accepted ON plan finds no entry.
+        scene_installed(true);
+        assert_eq!(vbc_controller_scene_wanted(), 0);
+        unsafe { vbc_controller_scene_root(1 as *mut c_void, 2 as *mut c_void) };
+        assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 0);
+        scene_released();
+    }
+
+    #[test]
+    fn idle_compact_scene_schedules_no_ui_task() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        scene_installed(true);
+        SCENE.with(|scene| *scene = Some(scene_root));
+        // The stock Point never calls engnCore_onupdate and no timer replaces it:
+        // with nothing queued the dispatcher is left alone.
+        assert!(SHARED.with(|s| s.pending.is_none()));
+        for _ in 0..16 {
+            assert_eq!(vbc_controller_ui_pending(), 0);
+        }
+        unsafe { vbc_controller_scene_root(1 as *mut c_void, 2 as *mut c_void) };
+        assert_eq!(ROOT_CALLS.load(Ordering::SeqCst), 1);
+        for _ in 0..16 {
+            assert_eq!(vbc_controller_ui_pending(), 0);
+        }
+        scene_released();
     }
 
     #[test]

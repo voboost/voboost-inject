@@ -620,7 +620,7 @@ impl AgentCatalog {
 // the roster; this constant is its daemon-side mirror). The
 // stable_roster_matches_release_profile test fails the build when the two
 // copies drift apart.
-pub const STABLE_AGENT_IDS: [&str; 18] = [
+pub const STABLE_AGENT_IDS: [&str; 19] = [
     "settings",
     "font-cyrillic",
     "keyboard-ru",
@@ -639,6 +639,7 @@ pub const STABLE_AGENT_IDS: [&str; 18] = [
     "vehicle-drive-outing",
     "i18n-ru",
     "i18n-en",
+    "cluster-theme-minimalist",
 ];
 
 fn validate_file(file: &CatalogFile) -> Result<()> {
