@@ -84,29 +84,6 @@ jobs:
             cmake --build "$dir" --target "$target" -j 2>&1 | tail -n 60
           done
 
-      # Temporary investigation of the LSPlant std-module synthesis on a Linux host.
-      - name: Investigate the LSPlant standard library detection
-        if: failure()
-        run: |
-          set -u
-          src=build/third-party-source/lsplant/lsplant/src/main/jni
-          dir=build/third_party/arm64-v8a/lsplant
-          echo "== implicit include directories recorded by CMake"
-          grep -A14 "CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES" build/third_party/arm64-v8a/lsplant/CMakeFiles/*/CMakeCXXCompiler.cmake | head -n 16
-          echo "== clang include search list"
-          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --target=aarch64-none-linux-android28 \
-            --sysroot="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/sysroot" -E -x c++ -v /dev/null 2>&1 | sed -n '/search starts here/,/End of search/p' | head -n 20
-          echo "== experiment: -stdlib=libc++ in CMAKE_CXX_FLAGS"
-          exp="$RUNNER_TEMP/lsplant-libcxx"
-          cmake --fresh -G Ninja -S "$src" -B "$exp" \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
-            -DANDROID_STL=c++_static -DLSPLANT_BUILD_SHARED=OFF \
-            -DCMAKE_CXX_FLAGS=-stdlib=libc++ \
-            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -n 8
-          cmake --build "$exp" --target lsplant_static -j 2>&1 | tail -n 12
-          echo "experiment build exit=${PIPESTATUS[0]}"
-
       - name: Test repository tooling
         run: make test-tooling
 
