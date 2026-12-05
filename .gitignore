@@ -24,3 +24,6 @@ __pycache__/
 
 # Owner host test leftovers published beside the daemon manifest
 /daemon/.owner-desired-catalog-*/
+
+# Uninstall cache cleanup test leftovers
+/uninstall/cache-cleanup-*/
