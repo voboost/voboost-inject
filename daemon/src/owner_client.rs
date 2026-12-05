@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use voboost_contract::runtime_owner::{Command, Outcome};
 #[cfg(test)]
 use voboost_contract::runtime_owner::{Reply, Request, SCHEMA};
-const EXCHANGE: Duration = Duration::from_millis(500);
+const EXCHANGE: Duration = Duration::from_millis(1000);
 
 pub(crate) fn call(command: Command) -> io::Result<Outcome> {
     call_until(command, Instant::now() + EXCHANGE)
