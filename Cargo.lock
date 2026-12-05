@@ -786,6 +786,11 @@ dependencies = [
 [[package]]
 name = "voboost-qconn"
 version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "voboost-contract-core",
+]
 
 [[package]]
 name = "voboost-restore"

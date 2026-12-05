@@ -1,6 +1,91 @@
 //! Bounded qconn codec for the admitted native cluster bootstrap.
 //! The caller owns the transport deadline and artifact/path admission.
-use std::io::{Read, Write};
+use std::fmt;
+use std::io::{self, Read, Write};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorKind {
+    Io(io::ErrorKind),
+    /// The open response was an exact ENOENT with its complete prompt.
+    OpenAbsent,
+    Rejected,
+}
+
+#[derive(Debug)]
+pub struct Error {
+    kind: ErrorKind,
+    detail: String,
+}
+
+impl Error {
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    pub fn io(kind: io::ErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Io(kind),
+            detail: detail.into(),
+        }
+    }
+
+    pub fn rejected(detail: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Rejected,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn context(self, operation: impl fmt::Display) -> Self {
+        Self {
+            kind: self.kind,
+            detail: format!("{operation}: {self}"),
+        }
+    }
+
+    fn append_context(self, prefix: impl fmt::Display) -> Self {
+        Self {
+            kind: self.kind,
+            detail: format!("{prefix}; {self}"),
+        }
+    }
+
+    fn open_errno(errno: u64) -> Self {
+        let kind = if errno == 2 {
+            ErrorKind::OpenAbsent
+        } else {
+            ErrorKind::Rejected
+        };
+        Self {
+            kind,
+            detail: format!("QNX bootstrap open failed: errno {errno}"),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::io(error.kind(), error.to_string())
+    }
+}
+
+impl From<Error> for String {
+    fn from(error: Error) -> String {
+        error.detail
+    }
+}
+
+pub mod bootstrap;
+pub mod install_staging;
+pub mod protected;
 
 const PROMPT: &[u8] = b"<qconn-file> ";
 const LIMIT: usize = 65536;
@@ -10,23 +95,96 @@ enum OpenResponse {
     Errno(u64),
 }
 
-pub struct Qconn<R, W> {
+/// The existing string-error interface used by the installer and bootstrap.
+pub struct Qconn<R, W>(TypedQconn<R, W>);
+
+macro_rules! legacy_methods {
+    ($(fn $method:ident($($arg:ident: $arg_type:ty),*) -> $result:ty;)*) => {
+        $(
+            pub fn $method(&mut self, $($arg: $arg_type),*) -> Result<$result, String> {
+                self.0.$method($($arg),*).map_err(String::from)
+            }
+        )*
+    };
+}
+
+impl<R: Read, W: Write> Qconn<R, W> {
+    pub fn new(input: R, output: W) -> Self {
+        Self(TypedQconn::new(input, output))
+    }
+
+    pub fn into_parts(self) -> (R, W) {
+        self.0.into_parts()
+    }
+
+    pub(crate) fn typed(&mut self) -> &mut TypedQconn<R, W> {
+        &mut self.0
+    }
+
+    legacy_methods! {
+        fn begin_file() -> ();
+        fn open(name: &str, flags: u32, mode: u32) -> (u64, u64, u64);
+        fn probe_absent(name: &str, flags: u32) -> bool;
+        fn probe_readonly_startup() -> ();
+        fn read(fd: u64, offset: u64, count: usize) -> Vec<u8>;
+        fn write(fd: u64, offset: u64, bytes: &[u8]) -> ();
+        fn close(fd: u64) -> ();
+        fn chmod(fd: u64, mode: u32) -> ();
+        fn chown_root(fd: u64) -> ();
+        fn rename(from: &str, to: &str) -> ();
+        fn remove(name: &str) -> ();
+        fn launch(executable: &str, argv: &[&str]) -> u32;
+        fn launch_complete(executable: &str, argv: &[&str]) -> u32;
+        fn launch_receipt(executable: &str, argv: &[&str]) -> Vec<u8>;
+    }
+
+    pub fn launch_pty_complete(
+        &mut self,
+        executable: &str,
+        argv: &[&str],
+        acknowledge: impl FnOnce(u32),
+    ) -> Result<(), String> {
+        self.0
+            .launch_pty_complete(executable, argv, acknowledge)
+            .map_err(String::from)
+    }
+}
+
+/// The same bounded codec with I/O and protocol failures kept distinct.
+pub struct TypedQconn<R, W> {
     input: R,
     output: W,
 }
 
-fn invalid(message: &str) -> String {
-    format!("Invalid QNX bootstrap protocol: {message}")
+fn invalid(message: &str) -> Error {
+    Error::rejected(format!("Invalid QNX bootstrap protocol: {message}"))
 }
 
-fn hex(value: &str) -> Result<u64, String> {
+fn hex(value: &str) -> Result<u64, Error> {
     if value.is_empty() || value.len() > 16 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("hex field"));
     }
     u64::from_str_radix(value, 16).map_err(|_| invalid("hex overflow"))
 }
 
-fn path(value: &str) -> Result<(), String> {
+fn file_errno(line: &str) -> Option<u64> {
+    // qconn may send strerror text instead of a number. Never emit arbitrary
+    // reply text or infer absence from a substring.
+    match line.strip_prefix("e:")? {
+        "Operation not permitted" => Some(1),
+        "No such file or directory" => Some(2),
+        "Interrupted system call" => Some(4),
+        "Input/output error" => Some(5),
+        "Bad file descriptor" => Some(9),
+        "Permission denied" => Some(13),
+        "Invalid argument" => Some(22),
+        "No space left on device" => Some(28),
+        "Read-only file system" => Some(30),
+        number => hex(number).ok().filter(|errno| *errno != 0),
+    }
+}
+
+fn path(value: &str) -> Result<(), Error> {
     if !value.starts_with('/')
         || value.len() > 256
         || value.split('/').any(|p| p == ".." || p == ".")
@@ -39,7 +197,7 @@ fn path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-impl<R: Read, W: Write> Qconn<R, W> {
+impl<R: Read, W: Write> TypedQconn<R, W> {
     pub fn new(input: R, output: W) -> Self {
         Self { input, output }
     }
@@ -48,22 +206,20 @@ impl<R: Read, W: Write> Qconn<R, W> {
         (self.input, self.output)
     }
 
-    fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.output
             .write_all(bytes)
             .and_then(|()| self.output.flush())
-            .map_err(|e| e.to_string())
+            .map_err(Error::from)
     }
 
-    fn raw(&mut self) -> Result<u8, String> {
+    fn raw(&mut self) -> Result<u8, Error> {
         let mut byte = [0];
-        self.input
-            .read_exact(&mut byte)
-            .map_err(|e| e.to_string())?;
+        self.input.read_exact(&mut byte).map_err(Error::from)?;
         Ok(byte[0])
     }
 
-    fn text(&mut self) -> Result<u8, String> {
+    fn text(&mut self) -> Result<u8, Error> {
         // Negotiation is permitted only in text framing, never in a binary body.
         for _ in 0..LIMIT {
             let byte = self.raw()?;
@@ -104,7 +260,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Err(invalid("telnet negotiation limit"))
     }
 
-    fn until(&mut self, suffix: &[u8]) -> Result<Vec<u8>, String> {
+    fn until(&mut self, suffix: &[u8]) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
         for _ in 0..LIMIT {
             bytes.push(self.text()?);
@@ -115,7 +271,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Err(invalid("response limit"))
     }
 
-    fn line(&mut self) -> Result<String, String> {
+    fn line(&mut self) -> Result<String, Error> {
         let bytes = self.until(b"\n")?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("non-ASCII response"))?;
         if !text.is_ascii() {
@@ -124,7 +280,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Ok(text.trim_end_matches(['\r', '\n']).to_owned())
     }
 
-    fn prompt(&mut self) -> Result<(), String> {
+    fn prompt(&mut self) -> Result<(), Error> {
         for &byte in PROMPT {
             if self.text()? != byte {
                 return Err(invalid("file prompt"));
@@ -133,7 +289,17 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Ok(())
     }
 
-    pub fn begin_file(&mut self) -> Result<(), String> {
+    fn check_file_rejection(&mut self, line: &str, operation: &str) -> Result<(), Error> {
+        let Some(errno) = file_errno(line) else {
+            return Ok(());
+        };
+        let failure = format!("QNX bootstrap {operation} failed: errno {errno}");
+        self.prompt()
+            .map_err(|error| error.append_context(&failure))?;
+        Err(Error::rejected(failure))
+    }
+
+    pub fn begin_file(&mut self) -> Result<(), Error> {
         self.until(b"QCONN\r\n")?;
         self.send(b"service file\n")?;
         if self.line()? != "OK" {
@@ -142,20 +308,20 @@ impl<R: Read, W: Write> Qconn<R, W> {
         self.prompt()
     }
 
-    pub fn open(&mut self, name: &str, flags: u32, mode: u32) -> Result<(u64, u64, u64), String> {
+    pub fn open(&mut self, name: &str, flags: u32, mode: u32) -> Result<(u64, u64, u64), Error> {
         match self.open_response(name, flags, mode)? {
             OpenResponse::Opened(fd, mode, size) => Ok((fd, mode, size)),
-            OpenResponse::Errno(errno) => Err(format!("QNX bootstrap open failed: errno {errno}")),
+            OpenResponse::Errno(errno) => Err(Error::open_errno(errno)),
         }
     }
 
     /// Absence evidence requires an exact remote ENOENT and complete framing.
     /// Existing files or directories are closed and reported as present.
     /// The caller must supply its platform's admitted read-only/NOFOLLOW flags.
-    pub fn probe_absent(&mut self, name: &str, flags: u32) -> Result<bool, String> {
+    pub fn probe_absent(&mut self, name: &str, flags: u32) -> Result<bool, Error> {
         match self.open_response(name, flags, 0)? {
             OpenResponse::Errno(2) => Ok(true),
-            OpenResponse::Errno(errno) => Err(format!("QNX bootstrap open failed: errno {errno}")),
+            OpenResponse::Errno(errno) => Err(Error::open_errno(errno)),
             OpenResponse::Opened(fd, _, _) => {
                 self.close(fd)?;
                 Ok(false)
@@ -165,7 +331,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
 
     /// Test the admitted OEM startup file without creating, truncating, or
     /// writing it. A writable descriptor is closed before reporting failure.
-    pub fn probe_readonly_startup(&mut self) -> Result<(), String> {
+    pub fn probe_readonly_startup(&mut self) -> Result<(), Error> {
         const FLAGS: u32 = 0o000001 | 0o000200 | 0o010000;
         match self.open_response("/scripts/startup_cluster.sh", FLAGS, 0)? {
             OpenResponse::Errno(30) => return Ok(()),
@@ -175,29 +341,15 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Err(invalid("OEM startup filesystem is not proven read-only"))
     }
 
-    fn open_response(&mut self, name: &str, flags: u32, mode: u32) -> Result<OpenResponse, String> {
+    fn open_response(&mut self, name: &str, flags: u32, mode: u32) -> Result<OpenResponse, Error> {
         path(name)?;
         self.send(format!("o:\"{name}\":{flags:x}:{mode:x}\n").as_bytes())?;
         let line = self.line()?;
-        // qconn returns an error frame for a missing/inaccessible file. Do not
-        // expose echoed paths or arbitrary response contents in diagnostics.
-        if let Some(error) = line.strip_prefix("e:") {
-            // OEM qconn file_error formats strerror(ENOENT), not its number.
-            // Admit only the observed exact C-locale spelling; never infer
-            // absence from arbitrary diagnostic text or a substring.
-            let errno = if error == "No such file or directory" {
-                Ok(2)
-            } else if error == "Read-only file system" {
-                Ok(30)
-            } else {
-                hex(error)
-            };
-            if let Ok(errno) = errno {
-                if errno != 0 {
-                    self.prompt()?;
-                    return Ok(OpenResponse::Errno(errno));
-                }
-            }
+        if let Some(errno) = file_errno(&line) {
+            self.prompt().map_err(|error| {
+                error.append_context(format!("QNX bootstrap open failed: errno {errno}"))
+            })?;
+            return Ok(OpenResponse::Errno(errno));
         }
         let fields: Vec<_> = line.split(':').collect();
         if fields.len() != 5 || fields[0] != "o" || fields[4] != format!("\"{name}\"") {
@@ -208,7 +360,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Ok(OpenResponse::Opened(result.0, result.1, result.2))
     }
 
-    pub fn read(&mut self, fd: u64, offset: u64, count: usize) -> Result<Vec<u8>, String> {
+    pub fn read(&mut self, fd: u64, offset: u64, count: usize) -> Result<Vec<u8>, Error> {
         if count == 0 || count > LIMIT || offset.checked_add(count as u64).is_none() {
             return Err(invalid("read extent"));
         }
@@ -216,6 +368,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         let mut body = Vec::with_capacity(count);
         loop {
             let line = self.line()?;
+            self.check_file_rejection(&line, "read")?;
             let fields: Vec<_> = line.split(':').collect();
             let more = fields.first() == Some(&"o+");
             if !(more && fields.len() == 2 || fields.first() == Some(&"o") && fields.len() == 4) {
@@ -234,7 +387,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
             body.resize(start + length, 0);
             self.input
                 .read_exact(&mut body[start..])
-                .map_err(|e| e.to_string())?;
+                .map_err(Error::from)?;
             if !more {
                 break;
             }
@@ -243,7 +396,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Ok(body)
     }
 
-    pub fn write(&mut self, fd: u64, offset: u64, bytes: &[u8]) -> Result<(), String> {
+    pub fn write(&mut self, fd: u64, offset: u64, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() || bytes.len() > LIMIT {
             return Err(invalid("write extent"));
         }
@@ -252,47 +405,51 @@ impl<R: Read, W: Write> Qconn<R, W> {
             .ok_or_else(|| invalid("write overflow"))?;
         self.send(format!("w:{fd:x}:{offset:x}:{:x}:0\n", bytes.len()).as_bytes())?;
         self.send(bytes)?;
-        if self.line()? != format!("o:{:x}:{next:x}", bytes.len()) {
+        let line = self.line()?;
+        self.check_file_rejection(&line, "write")?;
+        if line != format!("o:{:x}:{next:x}", bytes.len()) {
             return Err(invalid("write acknowledgement"));
         }
         self.prompt()
     }
 
-    fn simple(&mut self, command: String) -> Result<(), String> {
+    fn simple(&mut self, command: String, operation: &str) -> Result<(), Error> {
         self.send(command.as_bytes())?;
-        if self.line()? != "o" {
+        let line = self.line()?;
+        self.check_file_rejection(&line, operation)?;
+        if line != "o" {
             return Err(invalid("operation acknowledgement"));
         }
         self.prompt()
     }
 
-    pub fn close(&mut self, fd: u64) -> Result<(), String> {
-        self.simple(format!("c:{fd:x}\n"))
+    pub fn close(&mut self, fd: u64) -> Result<(), Error> {
+        self.simple(format!("c:{fd:x}\n"), "close")
     }
-    pub fn chmod(&mut self, fd: u64, mode: u32) -> Result<(), String> {
-        self.simple(format!("a:{fd:x}:{mode:x}\n"))
+    pub fn chmod(&mut self, fd: u64, mode: u32) -> Result<(), Error> {
+        self.simple(format!("a:{fd:x}:{mode:x}\n"), "chmod")
     }
-    pub fn chown_root(&mut self, fd: u64) -> Result<(), String> {
-        self.simple(format!("u:{fd:x}:0:0\n"))
+    pub fn chown_root(&mut self, fd: u64) -> Result<(), Error> {
+        self.simple(format!("u:{fd:x}:0:0\n"), "chown")
     }
-    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
         path(from)?;
         path(to)?;
-        self.simple(format!("m:\"{from}\":\"{to}\"\n"))
+        self.simple(format!("m:\"{from}\":\"{to}\"\n"), "rename")
     }
 
     /// Removes only the explicitly admitted file; recursive deletion is forbidden.
-    pub fn remove(&mut self, name: &str) -> Result<(), String> {
+    pub fn remove(&mut self, name: &str) -> Result<(), Error> {
         path(name)?;
-        self.simple(format!("d:\"{name}\":0\n"))
+        self.simple(format!("d:\"{name}\":0\n"), "remove")
     }
 
     /// Use a fresh connection. Tokens are backend-admitted, never frontend input.
-    pub fn launch(&mut self, executable: &str, argv: &[&str]) -> Result<u32, String> {
+    pub fn launch(&mut self, executable: &str, argv: &[&str]) -> Result<u32, Error> {
         self.start(executable, argv, false)
     }
 
-    fn launcher_prompt(&mut self) -> Result<(), String> {
+    fn launcher_prompt(&mut self) -> Result<(), Error> {
         for &byte in b"<qconn-launcher> " {
             if self.text()? != byte {
                 return Err(invalid("launcher prompt"));
@@ -306,7 +463,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         executable: &str,
         argv: &[&str],
         direct_output: bool,
-    ) -> Result<u32, String> {
+    ) -> Result<u32, Error> {
         path(executable)?;
         if argv.is_empty()
             || argv.len() > 32
@@ -357,14 +514,14 @@ impl<R: Read, W: Write> Qconn<R, W> {
         executable: &str,
         argv: &[&str],
         acknowledge: impl FnOnce(u32),
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         acknowledge(self.launch(executable, argv)?);
         self.drain_output(|_| {})
     }
 
     /// Keep the launcher's direct socket alive until EOF. The transport owns the
     /// wall deadline; the caller must still verify its correlated native report.
-    pub fn launch_complete(&mut self, executable: &str, argv: &[&str]) -> Result<u32, String> {
+    pub fn launch_complete(&mut self, executable: &str, argv: &[&str]) -> Result<u32, Error> {
         let pid = self.start(executable, argv, true)?;
         self.drain_output(|_| {})?;
         Ok(pid)
@@ -372,7 +529,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
 
     /// Return bounded helper output after observing launcher EOF. The caller
     /// must authenticate the receipt before treating any bytes as evidence.
-    pub fn launch_receipt(&mut self, executable: &str, argv: &[&str]) -> Result<Vec<u8>, String> {
+    pub fn launch_receipt(&mut self, executable: &str, argv: &[&str]) -> Result<Vec<u8>, Error> {
         self.start(executable, argv, true)?;
         let mut receipt = Vec::new();
         let result = self.drain_output(|bytes| receipt.extend_from_slice(bytes));
@@ -383,7 +540,7 @@ impl<R: Read, W: Write> Qconn<R, W> {
         Ok(receipt)
     }
 
-    fn drain_output(&mut self, mut observe: impl FnMut(&[u8])) -> Result<(), String> {
+    fn drain_output(&mut self, mut observe: impl FnMut(&[u8])) -> Result<(), Error> {
         let mut total = 0;
         let mut scratch = [0_u8; 4096];
         loop {
@@ -402,7 +559,13 @@ impl<R: Read, W: Write> Qconn<R, W> {
                 Ok(count) if count <= LIMIT - total => total += count,
                 Ok(_) => return Err(invalid("launcher output limit")),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(invalid("launcher output read failed")),
+                Err(error) => {
+                    // Keep the transport category rather than arbitrary error text.
+                    return Err(Error::io(
+                        error.kind(),
+                        format!("QNX launcher output read failed: {:?}", error.kind()),
+                    ));
+                }
             }
         }
     }
@@ -436,6 +599,42 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error, expected);
         }
+    }
+
+    #[test]
+    fn file_operations_preserve_only_the_framed_remote_error_code() {
+        for (reply, expected) in [
+            (
+                "e:d\r\n<qconn-file> ",
+                "QNX bootstrap read failed: errno 13",
+            ),
+            (
+                "e:Permission denied\r\n<qconn-file> ",
+                "QNX bootstrap read failed: errno 13",
+            ),
+            (
+                "e:5\r\nwrong-prompt",
+                "QNX bootstrap read failed: errno 5; Invalid QNX bootstrap protocol: file prompt",
+            ),
+            (
+                "e:d:private-path\r\n<qconn-file> ",
+                "Invalid QNX bootstrap protocol: read response",
+            ),
+        ] {
+            let error = Qconn::new(Cursor::new(reply), Vec::new())
+                .read(0, 0, 16)
+                .unwrap_err();
+            assert_eq!(error, expected);
+        }
+        assert_eq!(
+            Qconn::new(
+                Cursor::new(b"e:Bad file descriptor\r\n<qconn-file> "),
+                Vec::new()
+            )
+            .close(3)
+            .unwrap_err(),
+            "QNX bootstrap close failed: errno 9"
+        );
     }
 
     #[test]
@@ -598,7 +797,7 @@ mod tests {
     fn refuses_unsupported_telnet_options() {
         let mut sent = Vec::new();
         let mut wire = Qconn::new(Cursor::new(b"\xff\xfd\x01\xff\xfb\x03X"), &mut sent);
-        assert_eq!(wire.text().unwrap(), b'X');
+        assert_eq!(wire.0.text().unwrap(), b'X');
         assert_eq!(sent, b"\xff\xfc\x01\xff\xfe\x03");
     }
 
@@ -686,7 +885,7 @@ mod tests {
             let mut sent = Vec::new();
             assert_eq!(
                 Qconn::new(input, &mut sent).launch_complete("/tmp/a", &["a"]),
-                Err(invalid(expected))
+                Err(invalid(expected).into())
             );
             assert_eq!(sent, b"service launcher\nset nopty\n");
         }
@@ -706,7 +905,7 @@ mod tests {
         let mut pid = None;
         assert_eq!(
             wire.launch_pty_complete("/tmp/a", &["a"], |value| pid = Some(value)),
-            Err(invalid("launcher output read failed"))
+            Err("QNX launcher output read failed: TimedOut".into())
         );
         assert_eq!(pid, Some(123));
         let (_, sent) = wire.into_parts();
@@ -743,7 +942,7 @@ mod tests {
                     .chain(Cursor::new(b"private partial output"))
                     .chain(Failed(kind))
             };
-            let expected = invalid("launcher output read failed");
+            let expected = format!("QNX launcher output read failed: {kind:?}");
             assert_eq!(
                 Qconn::new(input(), Vec::new()).launch_complete("/tmp/a", &["a"]),
                 Err(expected.clone())
