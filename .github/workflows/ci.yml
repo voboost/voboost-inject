@@ -69,6 +69,21 @@ jobs:
       - name: Build disposable Android validation artifacts
         run: npm run dev:android
 
+      # The Makefile hides the CMake output of the third-party build; repeat the exact
+      # failing build with its output so the cause reaches the run log.
+      - name: Show the third-party native build output on failure
+        if: failure()
+        run: |
+          set -u
+          echo "cmake: $(cmake --version | head -n 1); ninja: $(ninja --version)"
+          for dir in build/third_party/*/lsplant build/third_party/*/dobby; do
+            test -f "$dir/CMakeCache.txt" || continue
+            target=dobby_static; case "$dir" in */lsplant) target=lsplant_static;; esac
+            echo "== $dir ($target)"
+            grep -E '^(CMAKE_GENERATOR|CMAKE_MAKE_PROGRAM|CMAKE_CXX_COMPILER|CMAKE_BUILD_TYPE):' "$dir/CMakeCache.txt"
+            cmake --build "$dir" --target "$target" -j 2>&1 | tail -n 60
+          done
+
       - name: Test repository tooling
         run: make test-tooling
 
