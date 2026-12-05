@@ -34,6 +34,7 @@ void callback() {
 // Appthemmgr::getTheme record of this Point process.
 int           prefab, node, owner;
 int           original_calls, theme_calls, scene_calls, scopes_entered, scopes_left;
+int           published, publish_calls;
 unsigned      display_theme = 1;
 bool          theme_raises, wanted, foreign_thread, nest;
 int           last_scope;
@@ -73,6 +74,13 @@ void scene_root(void *object, void *control) {
     if (nest) {
         nested();
     }
+}
+
+// The controller learns the stock display of every built root before any delivery.
+void stock_display(int display) {
+    assert(scene_calls <= publish_calls);
+    published = display;
+    ++publish_calls;
 }
 
 int scope_enter() {
@@ -125,6 +133,9 @@ extern "C" int vbc_controller_scene_wanted(void) {
 }
 extern "C" void vbc_controller_scene_root(void *object, void *control) {
     scene_root(object, control);
+}
+extern "C" void vbc_controller_stock_display(int display) {
+    stock_display(display);
 }
 extern "C" int vbc_ui_frame_scope_enter(void) {
     return scope_enter();
@@ -205,4 +216,28 @@ int main() {
     assert(scene_calls == 3 && scopes_entered == 3 && scopes_left == 3 && last_scope == 2);
     assert(state.ready(42));
     state.leave(42, false);
+
+    // The lowered Minimalist (display 4) is not delivered; the raised build that
+    // follows is, so the scene settles after every panel movement. The stock
+    // display of every built root is published before any delivery, and an
+    // unreadable record refuses both.
+    const int publishes = publish_calls;
+    display_theme       = 4;
+    build();
+    assert(published == 4 && publish_calls == publishes + 1);
+    assert(scene_calls == 3 && scopes_entered == 3);
+    display_theme = 1;
+    build();
+    assert(published == 1 && publish_calls == publishes + 2);
+    assert(scene_calls == 4 && scopes_entered == 4 && scopes_left == 4 && !state.ready(42));
+    theme_raises = true;
+    build();
+    assert(published == -1 && publish_calls == publishes + 3);
+    assert(scene_calls == 4 && scopes_entered == 4);
+    theme_raises = false;
+    // Another theme is published and delivered nowhere.
+    display_theme = 2;
+    build();
+    assert(published == 2 && publish_calls == publishes + 4);
+    assert(scene_calls == 4 && scopes_entered == 4);
 }

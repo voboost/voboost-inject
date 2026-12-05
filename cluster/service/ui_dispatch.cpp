@@ -87,6 +87,8 @@ extern "C" int vbc_submit_ui_task(Callback callback) noexcept {
 
 extern "C" int vbc_controller_scene_wanted(void);
 extern "C" void vbc_controller_scene_root(void *object, void *owner);
+// The stock display of every theme root built while the scene is wanted.
+extern "C" void vbc_controller_stock_display(int display);
 // The owning UI frame of the implant, published by preload.cpp.
 extern "C" int vbc_ui_frame_scope_enter(void);
 extern "C" void vbc_ui_frame_scope_leave(int scope);
@@ -127,24 +129,26 @@ static_assert(sizeof(KanziShared) == 2 * sizeof(void *));
 } // namespace vbc
 
 // Read-only stock selector of the Point process, the same record its own
-// dataPrepare() reads: only display 1 is the raised Minimalist. The OEM call
-// may raise, so it runs inside its own try block.
-extern "C" int vbc_kanzi_raised_minimalist() noexcept {
+// dataPrepare() reads: display 1 is the raised Minimalist and display 4 the
+// lowered one, both the user's single selected theme. The controller keeps the
+// applied Minimalist row across display 4 from the same selector. The OEM call
+// may raise, so it runs inside its own try block; -1 when unreadable.
+extern "C" int vbc_kanzi_stock_display() noexcept {
     using GetTheme = void (*)(void *);
     static void *symbol;
     const auto get_theme =
         reinterpret_cast<GetTheme>(resolve_ready(&symbol, themmgr_library, gettheme_name));
     if (!get_theme) {
-        return 0;
+        return -1;
     }
     try {
         alignas(alignof(void *)) unsigned char record[theme_record];
         get_theme(record);
-        unsigned id = 0;
+        int id = -1;
         __builtin_memcpy(&id, record, sizeof(id));
-        return id == 1;
+        return id;
     } catch (...) {
-        return 0;
+        return -1;
     }
 }
 
@@ -171,11 +175,17 @@ __attribute__((used)) vbc::KanziShared vbc_kanzi_instantiate(void *prefab,
     if (!result.object || !result.owner || __atomic_exchange_n(&delivering, 1, __ATOMIC_ACQ_REL)) {
         return result;
     }
-    if (vbc_controller_scene_wanted() && vbc_kanzi_raised_minimalist()) {
-        const int scope = vbc_ui_frame_scope_enter();
-        if (scope) {
-            vbc_controller_scene_root(result.object, result.owner);
-            vbc_ui_frame_scope_leave(scope);
+    if (vbc_controller_scene_wanted()) {
+        // The stock display of every built root is published first: a scene kept
+        // applied through the lowered Minimalist (4) must not survive another theme.
+        const int display = vbc_kanzi_stock_display();
+        vbc_controller_stock_display(display);
+        if (display == 1) {
+            const int scope = vbc_ui_frame_scope_enter();
+            if (scope) {
+                vbc_controller_scene_root(result.object, result.owner);
+                vbc_ui_frame_scope_leave(scope);
+            }
         }
     }
     __atomic_store_n(&delivering, 0, __ATOMIC_RELEASE);

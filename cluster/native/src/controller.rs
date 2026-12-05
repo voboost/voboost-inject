@@ -227,6 +227,12 @@ static VEHICLE_DRIVE_PEDESTRIAN_WARNING_HIDE_ICON: AtomicBool = AtomicBool::new(
 // with OFF, Stop and every runtime replacement; nothing is scheduled at idle.
 type SceneRoot = unsafe extern "C" fn(*mut c_void, *mut c_void);
 static SCENE: Spin<Option<SceneRoot>> = Spin::new(None);
+// The lowered Minimalist is the user's selected theme with the panel down: the
+// OEM builds that root itself, the module hands its live edit back and reports
+// waiting-ui, and the compact block returns with the next raised build. The
+// applied row is kept across that phase and marked here; the applied report of
+// the rebuilt root is logged as the new application it is.
+static SCENE_DORMANT: AtomicBool = AtomicBool::new(false);
 
 fn scene_entry(plan: &Plan) -> Option<SceneRoot> {
     scene_entry_with(plan, |library, symbol| unsafe {
@@ -270,6 +276,34 @@ pub unsafe extern "C" fn vbc_controller_scene_root(object: *mut c_void, owner: *
     }
 }
 
+// Called by the implant interposer on the Kanzi UI thread with the stock display
+// of every theme root it builds while the scene is wanted: 1 is the raised
+// Minimalist and 4 the lowered one. The module repeats an unchanged waiting
+// report only once, so a scene kept applied through display 4 follows the
+// display here: a root of another theme ends that phase and the row waits for
+// the raised Minimalist again.
+#[no_mangle]
+pub extern "C" fn vbc_controller_stock_display(display: i32) {
+    if display < 0 || matches!(display, 1 | 4) || !SCENE_DORMANT.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    SHARED.with(|shared| {
+        let Some(row) = shared.snapshot.as_mut().and_then(|snapshot| {
+            snapshot
+                .rows
+                .iter_mut()
+                .find(|row| row.id == "cluster-theme-minimalist")
+        }) else {
+            return;
+        };
+        if row.state == ObservedState::Applied {
+            // The module's own reason for a stock display that is not the raised Minimalist.
+            row.state = ObservedState::WaitingUi;
+            row.reason = "Minimalist stock display is not the raised Minimalist".into();
+        }
+    });
+}
+
 #[no_mangle]
 pub extern "C" fn vbc_vehicle_drive_pedestrian_warning_hide_icon() -> i32 {
     i32::from(VEHICLE_DRIVE_PEDESTRIAN_WARNING_HIDE_ICON.load(Ordering::Acquire))
@@ -281,7 +315,11 @@ extern "C" {
     fn vbc_host_log(message: *const c_char);
     fn vbc_host_ui_ready() -> i32;
     fn vbc_host_schedule_ui_frame() -> i32;
+    fn vbc_kanzi_stock_display() -> i32;
 }
+// The stock display of the Point process that host tests model; -1 is unknown.
+#[cfg(not(target_os = "nto"))]
+static HOST_STOCK_DISPLAY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 #[cfg(not(target_os = "nto"))]
 unsafe extern "C" fn vbc_host_resolve(
     library: *const c_char,
@@ -303,6 +341,10 @@ unsafe extern "C" fn vbc_host_log(_message: *const c_char) {}
 #[cfg(not(target_os = "nto"))]
 unsafe extern "C" fn vbc_host_ui_ready() -> i32 {
     0
+}
+#[cfg(not(target_os = "nto"))]
+unsafe extern "C" fn vbc_kanzi_stock_display() -> i32 {
+    HOST_STOCK_DISPLAY.load(Ordering::Acquire)
 }
 fn string(value: *const c_char, max: usize) -> Result<String> {
     if value.is_null() {
@@ -378,8 +420,26 @@ unsafe extern "C" fn report(_user: *mut c_void, observation: *const sdk::Observa
         {
             return None;
         }
-        let applied =
-            state == ObservedState::Applied && (row.state != state || row.reason != reason);
+        // The lowered Minimalist (stock display 4) is the user's selected theme
+        // with the panel down. The OEM builds that root itself, the module hands
+        // its live edit back and reports waiting-ui, and the compact block returns
+        // with the next raised build (display 1). That is no lost application:
+        // the applied row stays, or a retained observation shows the setting as
+        // waiting until the next poll.
+        let minimalist = id == "cluster-theme-minimalist";
+        if minimalist
+            && state == ObservedState::WaitingUi
+            && row.state == ObservedState::Applied
+            && unsafe { vbc_kanzi_stock_display() } == 4
+        {
+            SCENE_DORMANT.store(true, Ordering::Release);
+            return None;
+        }
+        // Any other report of this scene ends the dormant phase; the applied
+        // report of the rebuilt root is logged as the new application it is.
+        let reapplied = minimalist && SCENE_DORMANT.swap(false, Ordering::AcqRel);
+        let applied = state == ObservedState::Applied
+            && (row.state != state || row.reason != reason || reapplied);
         let applied_reason = applied.then(|| reason.clone());
         row.state = state;
         row.reason = reason;
@@ -1954,6 +2014,127 @@ mod tests {
         assert!(reported.rows.iter().all(|row| {
             row.state == ObservedState::Applied && row.process.as_ref() == Some(&owner)
         }));
+    }
+
+    // Stock display 4 is the lowered Minimalist and display 1 the raised one.
+    // The OEM builds the lowered root itself; the module hands its live edit back
+    // from its frame and reports waiting-ui. The retained row stays applied: the
+    // compact block returns with the next raised build, and an observation kept
+    // until the next poll must not show the setting as waiting. The implant
+    // publishes the display of every built root, so another theme ends that phase.
+    #[test]
+    fn lowered_minimalist_keeps_the_applied_row_until_the_next_raised_build() {
+        use super::*;
+        let _guard = TEST_LOCK.lock().unwrap();
+        const APPLIED: &str = "compact Minimalist scene applied";
+        const LOWERED: &str = "Minimalist stock display is not the raised Minimalist";
+        fn observe(state: i32, reason: &str) {
+            let id = c("cluster-theme-minimalist").unwrap();
+            let reason = c(reason).unwrap();
+            let observation = sdk::Observation {
+                size: core::mem::size_of::<sdk::Observation>() as u32,
+                state,
+                id: id.as_ptr(),
+                reason: reason.as_ptr(),
+                revision: 2,
+                lifecycle: 1,
+            };
+            unsafe { report(core::ptr::null_mut(), &observation) };
+        }
+        fn row() -> (ObservedState, String) {
+            SHARED.with(|shared| {
+                let row = &shared.snapshot.as_ref().unwrap().rows[0];
+                (row.state, row.reason.clone())
+            })
+        }
+        SCENE_DORMANT.store(false, Ordering::Release);
+        let original = SHARED.with(|shared| {
+            shared.snapshot.replace(Snapshot {
+                generation: Some("4".repeat(64)),
+                revision: 2,
+                sha256: "5".repeat(64),
+                rows: vec![ObservedAgent {
+                    id: "cluster-theme-minimalist".into(),
+                    target_process: "point".into(),
+                    state: ObservedState::Applied,
+                    reason: APPLIED.into(),
+                    process: Some(ProcessIdentity {
+                        pid: 42,
+                        birth_identity: "1".repeat(64),
+                        executable_sha256: "2".repeat(64),
+                        endpoint_epoch: "3".repeat(64),
+                        lifecycle_generation: 1,
+                        supervisor: None,
+                    }),
+                }],
+            })
+        });
+        // Lowered display: the frame withdraws the live edit; the status stays applied.
+        HOST_STOCK_DISPLAY.store(4, Ordering::Release);
+        observe(4, "Minimalist live Point scene no longer matches");
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        observe(4, LOWERED);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        // The lowered root and an unreadable record keep the phase; the module
+        // itself repeats nothing, so a root of another theme ends it here.
+        vbc_controller_stock_display(4);
+        vbc_controller_stock_display(-1);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        vbc_controller_stock_display(2);
+        assert_eq!(row(), (ObservedState::WaitingUi, LOWERED.into()));
+        HOST_STOCK_DISPLAY.store(1, Ordering::Release);
+        observe(5, APPLIED);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        // Lowered again, then the raised build: the root of display 1 leaves the
+        // phase to the module, which rebuilds the block and reports it applied.
+        HOST_STOCK_DISPLAY.store(4, Ordering::Release);
+        observe(4, LOWERED);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        vbc_controller_stock_display(4);
+        vbc_controller_stock_display(1);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        HOST_STOCK_DISPLAY.store(1, Ordering::Release);
+        observe(5, APPLIED);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        // Another theme or an unreadable display is a real wait.
+        for display in [2, -1] {
+            HOST_STOCK_DISPLAY.store(display, Ordering::Release);
+            observe(4, LOWERED);
+            assert_eq!(row(), (ObservedState::WaitingUi, LOWERED.into()));
+            HOST_STOCK_DISPLAY.store(1, Ordering::Release);
+            observe(5, APPLIED);
+            assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        }
+        // A scene that never applied keeps its waiting reason while lowered.
+        SHARED.with(|shared| {
+            shared.snapshot.as_mut().unwrap().rows[0].state = ObservedState::WaitingUi
+        });
+        HOST_STOCK_DISPLAY.store(4, Ordering::Release);
+        observe(4, "awaiting raised Minimalist scene");
+        assert_eq!(
+            row(),
+            (
+                ObservedState::WaitingUi,
+                "awaiting raised Minimalist scene".into()
+            )
+        );
+        vbc_controller_stock_display(2);
+        assert_eq!(
+            row(),
+            (
+                ObservedState::WaitingUi,
+                "awaiting raised Minimalist scene".into()
+            )
+        );
+        HOST_STOCK_DISPLAY.store(1, Ordering::Release);
+        observe(5, APPLIED);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        // A genuinely applied scene is left to the module's own report.
+        vbc_controller_stock_display(2);
+        assert_eq!(row(), (ObservedState::Applied, APPLIED.into()));
+        HOST_STOCK_DISPLAY.store(-1, Ordering::Release);
+        SCENE_DORMANT.store(false, Ordering::Release);
+        SHARED.with(|shared| shared.snapshot = original);
     }
 
     #[test]
