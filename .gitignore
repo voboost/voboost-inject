@@ -21,3 +21,6 @@ __pycache__/
 /AGENTS.md.tmp
 /prebuilt/*/libdex_builder_static.a
 /prebuilt/*/liblsplant_static.a
+
+# Owner host test leftovers published beside the daemon manifest
+/daemon/.owner-desired-catalog-*/
