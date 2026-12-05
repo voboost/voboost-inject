@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    config, generation, installed_product, native_binary, operation_contract, plan, uninstall,
+    config, generation, installed_product, native_binary, operation_contract, plan,
+    status::InjectionAdmission, uninstall,
 };
 
 const STABLE_INJECT: &str = "/data/voboost/voboost-inject";
@@ -22,11 +23,20 @@ const MAX_DIAGNOSTIC_CHARS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Health {
+pub(crate) enum Health {
     Healthy,
+    /// The product is sound; an operator hold closes new injection admissions.
+    Paused,
     Degraded,
     Unknown,
     Unrecoverable,
+}
+
+/// What a verified resident status proves about new injection work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResidentAdmission {
+    Open,
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -161,6 +171,7 @@ struct StatusDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     i18n_current_readbacks: Option<crate::status::I18nReadbacks>,
     state: String,
+    injection_admission: crate::status::InjectionAdmission,
     killed: bool,
     panic: bool,
     injections: Vec<StatusInjection>,
@@ -431,26 +442,30 @@ fn inspect_installed() -> Result<InstalledProbe, String> {
             false
         }
     };
-    if let Err(error) = verify_status(
+    let admission = match verify_status(
         &manifest.release_identity,
         &manifest_sha256,
         &generation,
         startup,
     ) {
-        failures.push(format!("resident status: {error}"));
-    }
+        Ok(admission) => Some(admission),
+        Err(error) => {
+            failures.push(format!("resident status: {error}"));
+            None
+        }
+    };
     guard.verify_owner()?;
 
-    let health = if failures.is_empty() {
-        Health::Healthy
-    } else if recovery {
-        Health::Degraded
-    } else {
-        Health::Unrecoverable
-    };
-    let startup_control_available = current_plan.valid
-        && startup_daemon_admissible(startup, daemon_status)
-        && health != Health::Unrecoverable;
+    let health = classify_installed_health(
+        admission == Some(ResidentAdmission::Paused),
+        !failures.is_empty(),
+        recovery,
+    );
+    let startup_control_available = startup_control_available(
+        current_plan.valid,
+        startup_daemon_admissible(startup, daemon_status),
+        health,
+    );
     Ok(InstalledProbe {
         schema_version: 1,
         installed: true,
@@ -461,15 +476,7 @@ fn inspect_installed() -> Result<InstalledProbe, String> {
         active_generation,
         manifest_sha256: Some(manifest_sha256),
         last_operation,
-        recovery_status: if recovery {
-            if health == Health::Healthy {
-                RecoveryStatus::Managed
-            } else {
-                RecoveryStatus::Recoverable
-            }
-        } else {
-            RecoveryStatus::Unrecoverable
-        },
+        recovery_status: recovery_status(health, recovery),
         startup_control_available,
         logs_available: true,
         // Compatibility is independent of agent readiness: explicit reinstall repairs degraded runs.
@@ -495,6 +502,46 @@ fn unknown_probe(error: &str) -> InstalledProbe {
         upgrade_compatible: false,
         diagnostic: diagnostic(&[error.to_string()]),
     }
+}
+
+/// An operator hold needs no recovery: it ends with a resume or a reboot.
+fn recovery_status(health: Health, recovery: bool) -> RecoveryStatus {
+    if recovery {
+        if matches!(health, Health::Healthy | Health::Paused) {
+            RecoveryStatus::Managed
+        } else {
+            RecoveryStatus::Recoverable
+        }
+    } else {
+        RecoveryStatus::Unrecoverable
+    }
+}
+
+/// An operator hold is its own class: the product is sound and only new
+/// injection work waits. Any observed failure outranks it.
+pub(crate) fn classify_installed_health(
+    paused: bool,
+    has_failures: bool,
+    recovery: bool,
+) -> Health {
+    if has_failures {
+        if recovery {
+            Health::Degraded
+        } else {
+            Health::Unrecoverable
+        }
+    } else if paused {
+        Health::Paused
+    } else {
+        Health::Healthy
+    }
+}
+
+/// Startup control stays available while the resident runs the installed
+/// executable, including under an operator hold; only an unrecoverable
+/// product or an inadmissible daemon withdraws it.
+fn startup_control_available(plan_valid: bool, daemon_admissible: bool, health: Health) -> bool {
+    plan_valid && daemon_admissible && health != Health::Unrecoverable
 }
 
 fn startup_daemon_admissible(startup: plan::Startup, daemon: InjectStatus) -> bool {
@@ -591,7 +638,7 @@ fn verify_status(
     manifest_sha256: &str,
     generation: &generation::VerifiedGeneration,
     startup: plan::Startup,
-) -> Result<(), String> {
+) -> Result<ResidentAdmission, String> {
     confirm_status_with_execution(
         || crate::package_execution::verify_receipt(generation, startup),
         || {
@@ -613,10 +660,10 @@ fn verify_status(
     )
 }
 
-fn confirm_status_with_execution(
+fn confirm_status_with_execution<T>(
     execution: impl FnOnce() -> Result<(), String>,
-    status: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    status: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     execution()?;
     status()
 }
@@ -662,7 +709,7 @@ pub(crate) fn verify_status_bytes(
     catalog_sha256: &str,
     startup: plan::Startup,
     require_healthy_injections: bool,
-) -> Result<(), String> {
+) -> Result<ResidentAdmission, String> {
     if bytes.is_empty() || bytes.len() > MAX_STATUS_BYTES {
         return Err("status.json byte envelope is invalid".into());
     }
@@ -734,15 +781,28 @@ pub(crate) fn verify_status_bytes(
             return Err(format!("status.json authority mismatch: {field}"));
         }
     }
-    if status.state != "ready" {
-        return Err(format!(
-            "status.json daemon is not ready: state={}",
-            public_status_label(
-                &status.state,
-                &["starting", "ready", "degraded", "failed", "stopped"]
-            )
-        ));
-    }
+    // The published state and the explicit admission field must agree: a
+    // sound daemon reports exactly one of them, and a fault keeps its state.
+    let admission = match status.state.as_str() {
+        "ready" if status.injection_admission == InjectionAdmission::Open => {
+            ResidentAdmission::Open
+        }
+        "paused" if status.injection_admission == InjectionAdmission::Paused => {
+            ResidentAdmission::Paused
+        }
+        "ready" | "paused" => {
+            return Err("status.json injection admission contradicts the daemon state".into())
+        }
+        state => {
+            return Err(format!(
+                "status.json daemon is not ready: state={}",
+                public_status_label(
+                    state,
+                    &["starting", "ready", "paused", "degraded", "failed", "stopped"]
+                )
+            ))
+        }
+    };
     if status.killed != (startup == plan::Startup::None) {
         return Err(format!(
             "status.json kill switch mismatch: killed={}",
@@ -779,7 +839,14 @@ pub(crate) fn verify_status_bytes(
         }
         // A committed none plan publishes retained target observations before
         // stopping. They describe prior activity, not required live injections.
-        if require_healthy_injections && startup != plan::Startup::None && !healthy {
+        // Under an operator hold a target that was never admitted reports waiting.
+        let waiting_under_hold =
+            admission == ResidentAdmission::Paused && injection.state == "waiting";
+        if require_healthy_injections
+            && startup != plan::Startup::None
+            && !healthy
+            && !waiting_under_hold
+        {
             return Err(format!(
                 "status.json injection[{index}] is unhealthy: state={} reason={}",
                 public_status_label(
@@ -816,7 +883,7 @@ pub(crate) fn verify_status_bytes(
             ));
         }
     }
-    Ok(())
+    Ok(admission)
 }
 
 fn diagnostic(failures: &[String]) -> Option<String> {
@@ -1370,6 +1437,7 @@ mod tests {
             i18n_resource_readbacks: None,
             i18n_current_readbacks: None,
             state: "ready".into(),
+            injection_admission: InjectionAdmission::Open,
             killed: false,
             panic: false,
             executors: Vec::new(),
@@ -1463,6 +1531,150 @@ mod tests {
             false,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn paused_status_is_its_own_class_and_accepts_only_unadmitted_targets() {
+        let verify = |state: &str, reason: &str| {
+            let mut document: StatusDocument =
+                serde_json::from_slice(&status_fixture(state, reason)).unwrap();
+            document.state = "paused".into();
+            document.injection_admission = InjectionAdmission::Paused;
+            let mut bytes = serde_json::to_vec(&document).unwrap();
+            bytes.push(b'\n');
+            verify_status_bytes(
+                &bytes,
+                "1.0.0-beta1",
+                &"33".repeat(32),
+                &"11".repeat(32),
+                &"22".repeat(32),
+                plan::Startup::Interface,
+                true,
+            )
+        };
+        for (state, reason) in [
+            ("active", "started"),
+            ("waiting", "target-waiting"),
+            ("waiting", "initial-sync"),
+        ] {
+            assert_eq!(
+                verify(state, reason),
+                Ok(ResidentAdmission::Paused),
+                "{state}/{reason}"
+            );
+        }
+        // A failed, degraded or quarantined target is a fault, not a hold.
+        for (state, reason) in [
+            ("failed", "inject-failed"),
+            ("degraded", "target-degraded"),
+            ("quarantined", "panic"),
+            ("skipped-coexist", "unverified"),
+        ] {
+            assert!(verify(state, reason).is_err(), "{state}/{reason}");
+        }
+    }
+
+    #[test]
+    fn published_state_and_admission_field_must_agree() {
+        let verify = |state: &str, admission: InjectionAdmission| {
+            let mut document: StatusDocument =
+                serde_json::from_slice(&status_fixture("active", "started")).unwrap();
+            document.state = state.into();
+            document.injection_admission = admission;
+            let mut bytes = serde_json::to_vec(&document).unwrap();
+            bytes.push(b'\n');
+            verify_status_bytes(
+                &bytes,
+                "1.0.0-beta1",
+                &"33".repeat(32),
+                &"11".repeat(32),
+                &"22".repeat(32),
+                plan::Startup::Interface,
+                true,
+            )
+        };
+        assert_eq!(
+            verify("ready", InjectionAdmission::Open),
+            Ok(ResidentAdmission::Open)
+        );
+        assert_eq!(
+            verify("paused", InjectionAdmission::Paused),
+            Ok(ResidentAdmission::Paused)
+        );
+        for (state, admission) in [
+            ("ready", InjectionAdmission::Paused),
+            ("paused", InjectionAdmission::Open),
+        ] {
+            assert_eq!(
+                verify(state, admission).unwrap_err(),
+                "status.json injection admission contradicts the daemon state"
+            );
+        }
+        // A fault keeps its own state whichever admission is published.
+        for admission in [InjectionAdmission::Open, InjectionAdmission::Paused] {
+            assert_eq!(
+                verify("degraded", admission).unwrap_err(),
+                "status.json daemon is not ready: state=degraded"
+            );
+        }
+        assert_eq!(
+            verify("secret-state", InjectionAdmission::Open).unwrap_err(),
+            "status.json daemon is not ready: state=unrecognized"
+        );
+    }
+
+    #[test]
+    fn paused_hold_is_classified_apart_from_failures_and_never_needs_recovery() {
+        assert_eq!(classify_installed_health(true, false, true), Health::Paused);
+        assert_eq!(
+            classify_installed_health(true, false, false),
+            Health::Paused
+        );
+        assert_eq!(
+            classify_installed_health(false, false, true),
+            Health::Healthy
+        );
+        assert_eq!(
+            classify_installed_health(true, true, true),
+            Health::Degraded
+        );
+        assert_eq!(
+            classify_installed_health(false, true, true),
+            Health::Degraded
+        );
+        assert_eq!(
+            classify_installed_health(true, true, false),
+            Health::Unrecoverable
+        );
+        assert_eq!(
+            recovery_status(Health::Paused, true),
+            RecoveryStatus::Managed
+        );
+        assert_eq!(
+            recovery_status(Health::Healthy, true),
+            RecoveryStatus::Managed
+        );
+        assert_eq!(
+            recovery_status(Health::Degraded, true),
+            RecoveryStatus::Recoverable
+        );
+        assert_eq!(
+            recovery_status(Health::Paused, false),
+            RecoveryStatus::Unrecoverable
+        );
+        assert_eq!(serde_json::to_value(Health::Paused).unwrap(), "paused");
+        // A hold leaves startup control to the operator; a broken product or
+        // daemon withdraws it as before.
+        for health in [Health::Healthy, Health::Paused, Health::Degraded] {
+            assert!(startup_control_available(true, true, health), "{health:?}");
+        }
+        assert!(!startup_control_available(
+            true,
+            true,
+            Health::Unrecoverable
+        ));
+        assert!(!startup_control_available(false, true, Health::Paused));
+        assert!(!startup_control_available(true, false, Health::Paused));
     }
 
     #[test]

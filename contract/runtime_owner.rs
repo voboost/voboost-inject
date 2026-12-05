@@ -267,6 +267,10 @@ pub enum Command {
     SetStartup {
         startup: String,
     },
+    /// Operator hold on new injection and rebind admissions for the current boot.
+    SetInjectionAdmission {
+        paused: bool,
+    },
     SaveStartupRecovery {
         input: crate::desired::Input,
     },
@@ -458,6 +462,11 @@ pub enum Outcome {
         startup: String,
         installed_version: String,
     },
+    InjectionAdmissionSaved {
+        paused: bool,
+        user_revision: u64,
+        installed_version: String,
+    },
     NativeCan {
         value: Value,
     },
@@ -573,6 +582,7 @@ impl Request {
             Command::SetStartup { startup } => {
                 matches!(startup.as_str(), "none" | "hidden" | "interface")
             }
+            Command::SetInjectionAdmission { .. } => true,
             Command::ReadLogSession {} | Command::ReadNativeCan { .. } => true,
             Command::BeginNativeStateOutage { token }
             | Command::SnapshotNativeStateOutage { token }
@@ -782,6 +792,16 @@ impl<O: serde::de::DeserializeOwned + Into<Outcome>> Reply<O> {
                     .is_ok_and(|v| v.to_string() == *installed_version) =>
             {
                 return Err("invalid startup acknowledgement")
+            }
+            Outcome::InjectionAdmissionSaved {
+                user_revision,
+                installed_version,
+                ..
+            } if *user_revision > MAX_NATIVE_ID
+                || !semver::Version::parse(installed_version)
+                    .is_ok_and(|v| v.to_string() == *installed_version) =>
+            {
+                return Err("invalid injection admission acknowledgement")
             }
             Outcome::LogSession {
                 boot_id, writer_id, ..

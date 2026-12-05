@@ -635,6 +635,8 @@ struct StatusJson<'a> {
     )]
     i18n_current_readbacks: Option<I18nReadbacks>,
     state: &'a str,
+    #[serde(rename = "injectionAdmission")]
+    injection_admission: InjectionAdmission,
     killed: bool,
     panic: bool,
     injections: Vec<InjectionJson<'a>>,
@@ -665,6 +667,14 @@ struct InjectionJson<'a> {
     lifecycle_generation: Option<i64>,
     #[serde(rename = "currentEndpoint", skip_serializing_if = "Option::is_none")]
     current_endpoint: &'a Option<EndpointBinding>,
+}
+
+/// Operator admission of new injection and rebind workers for this boot.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum InjectionAdmission {
+    Open,
+    Paused,
 }
 
 #[derive(Default)]
@@ -714,6 +724,9 @@ pub struct Status {
     pub release_identity: String,
     pub manifest_sha256: String,
     pub daemon_state: String,
+    pub(crate) injection_admission: InjectionAdmission,
+    /// Last unreadable admission record; it never becomes ready output.
+    pub(crate) admission_read_failure: Option<String>,
     pub(crate) last_unsafe_native_failure: Option<UnsafeNativeFailure>,
     pub generation_id: String,
     pub catalog_sha256: String,
@@ -734,6 +747,8 @@ impl Default for Status {
             release_identity: String::new(),
             manifest_sha256: String::new(),
             daemon_state: "ready".to_string(),
+            injection_admission: InjectionAdmission::Open,
+            admission_read_failure: None,
             last_unsafe_native_failure: None,
             generation_id: String::new(),
             catalog_sha256: String::new(),
@@ -1031,6 +1046,15 @@ impl Status {
                 current_endpoint: &i.current_endpoint,
             })
             .collect();
+        // An operator hold is a sound daemon with closed admissions, not a
+        // fault: it publishes its own state. A real fault keeps its state.
+        let paused =
+            self.daemon_state == "ready" && self.injection_admission == InjectionAdmission::Paused;
+        let state = if paused {
+            "paused"
+        } else {
+            self.daemon_state.as_str()
+        };
         let mut json = StatusJson {
             schema_version: 1,
             startup_milestones: self.startup_milestones.clone(),
@@ -1046,7 +1070,8 @@ impl Status {
             cluster_unavailable: None,
             i18n_resource_readbacks: None,
             i18n_current_readbacks: None,
-            state: &self.daemon_state,
+            state,
+            injection_admission: self.injection_admission,
             last_unsafe_native_failure: &self.last_unsafe_native_failure,
             killed: self.kill_switch,
             panic: self.panic_quarantine,
@@ -2727,6 +2752,42 @@ mod tests {
             "{\"schemaVersion\":1,\"releaseIdentity\":\"1.0.0-beta1\",\"manifestSha256\":"
         ));
         assert!(s.serialize().ends_with("}\n"));
+    }
+
+    #[test]
+    fn operator_hold_publishes_explicit_admission_without_touching_rows() {
+        let mut s = Status {
+            release_identity: "1.0.0-beta1".into(),
+            manifest_sha256: "11".repeat(32),
+            startup_mode: crate::plan::Startup::Interface,
+            ..Status::default()
+        };
+        s.set_injection(
+            "settings",
+            "com.qinggan.app.setting",
+            InjectionState::Active,
+        );
+        let text = s.serialize();
+        // The explicit admission directly follows the daemon state.
+        let state = text.find("\"state\":\"ready\"").unwrap();
+        assert!(text[state..].starts_with("\"state\":\"ready\",\"injectionAdmission\":\"open\""));
+        let open: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(open["injections"][0]["state"], "active");
+
+        s.injection_admission = InjectionAdmission::Paused;
+        let text = s.serialize();
+        let state = text.find("\"state\":\"paused\"").unwrap();
+        assert!(text[state..].starts_with("\"state\":\"paused\",\"injectionAdmission\":\"paused\""));
+        let paused: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(paused["injections"], open["injections"]);
+        assert_eq!(paused["killed"], open["killed"]);
+        assert_eq!(paused["panic"], open["panic"]);
+
+        // A real fault keeps its own state; the hold stays explicit.
+        s.daemon_state = "degraded".into();
+        let fault: Value = serde_json::from_str(&s.serialize()).unwrap();
+        assert_eq!(fault["state"], "degraded");
+        assert_eq!(fault["injectionAdmission"], "paused");
     }
 
     #[test]

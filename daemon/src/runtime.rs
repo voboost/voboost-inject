@@ -265,6 +265,15 @@ struct RebindOutcome {
     identity: Option<injector::ResidentIdentity>,
 }
 
+/// Who requests one resident rebind. Uninstall cache maintenance is explicit
+/// teardown of an already injected process, so the operator admission hold
+/// does not stop it; only a queue closed for safety does.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RebindAdmission {
+    Operator,
+    Teardown,
+}
+
 fn pending_retry_semantics_match(
     retry: (&str, &str, i64, &[String], &str),
     current: (&str, &str, &[String], Option<&str>),
@@ -1161,9 +1170,53 @@ impl DaemonLoop {
     /// Execute one poll pass. Every manifest process remains observable so a
     /// resident implant can receive valid empty state and later re-enable.
     pub(crate) fn poll_once(&mut self) -> DaemonPollDisposition {
+        if self.apply_injection_admission(crate::injection_admission::current()) {
+            self.status.write_atomic();
+        }
         self.poll_with_plan(plan::read_runtime_and_validate)
     }
 
+    /// Apply the admission record read before this pass. Only new admissions
+    /// wait: running workers, tracked endpoints and published rows are kept.
+    /// An unreadable record cannot prove a hold and admits; the failure is
+    /// logged once and is never published as a pause.
+    fn apply_injection_admission(&mut self, record: Result<bool, String>) -> bool {
+        let paused = match &record {
+            Ok(paused) => *paused,
+            Err(error) => {
+                if self.status.admission_read_failure.as_deref() != Some(error.as_str()) {
+                    log::err("injection-admission", error);
+                    self.status.admission_read_failure = Some(error.clone());
+                }
+                false
+            }
+        };
+        if record.is_ok() {
+            self.status.admission_read_failure = None;
+        }
+        self.injection_jobs.set_admission_paused(paused);
+        self.rebind_jobs.set_admission_paused(paused);
+        // The published admission follows the queues that actually refuse work.
+        let paused = self.injection_jobs.admission_paused() && self.rebind_jobs.admission_paused();
+        let admission = if paused {
+            status::InjectionAdmission::Paused
+        } else {
+            status::InjectionAdmission::Open
+        };
+        if self.status.injection_admission == admission {
+            return false;
+        }
+        self.status.injection_admission = admission;
+        log::info(
+            "injection-admission",
+            if paused {
+                "operator hold active; new injection and rebind admissions wait"
+            } else {
+                "operator hold released; new injection and rebind admissions open"
+            },
+        );
+        true
+    }
     fn poll_with_plan(
         &mut self,
         read_plan: impl FnOnce(&generation::VerifiedGeneration) -> plan::Plan,
@@ -1479,9 +1532,15 @@ impl DaemonLoop {
 
         let observed_processes = self.generation.catalog.processes();
         let scan_begin = self.started.elapsed().as_millis() as u64;
-        let (appeared, died) = self
-            .watcher
-            .poll_pass_generation(&self.generation, &observed_processes);
+        // Do not consume new target observations while admissions are held.
+        // The first scan after release must discover them normally, not replay stale PIDs.
+        let (appeared, died) =
+            if self.status.injection_admission == status::InjectionAdmission::Paused {
+                (Vec::new(), Vec::new())
+            } else {
+                self.watcher
+                    .poll_pass_generation(&self.generation, &observed_processes)
+            };
         let scan_end = self.started.elapsed().as_millis() as u64;
         self.preparation.observe(
             self.watcher.observed_targets(),
@@ -2061,6 +2120,7 @@ impl DaemonLoop {
         maps: &reconcile::ProcMapsSnapshot,
         maps_starttime: u64,
         mut preparation: Option<crate::startup_preparation::Attempt>,
+        admission: RebindAdmission,
     ) -> Result<(), String> {
         crate::startup_preparation::Attempt::stage(
             &mut preparation,
@@ -2102,18 +2162,21 @@ impl DaemonLoop {
             self.started.elapsed().as_millis() as u64,
         );
         let startup_sample = self.startup_ready(process, pid, initial.starttime, plan);
-        self.rebind_jobs
-            .dispatch(pid, context, move || {
-                let (result, record, downlink, identity) =
-                    injector::rebind_resident(pid, &abi, &worker_process, &worker_authority);
-                RebindOutcome {
-                    result,
-                    record: record.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
-                    downlink: downlink.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
-                    identity,
-                }
-            })
-            .map_err(|(_, error)| error)?;
+        let worker = move || {
+            let (result, record, downlink, identity) =
+                injector::rebind_resident(pid, &abi, &worker_process, &worker_authority);
+            RebindOutcome {
+                result,
+                record: record.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
+                downlink: downlink.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
+                identity,
+            }
+        };
+        match admission {
+            RebindAdmission::Operator => self.rebind_jobs.dispatch(pid, context, worker),
+            RebindAdmission::Teardown => self.rebind_jobs.dispatch_teardown(pid, context, worker),
+        }
+        .map_err(|(_, error)| error)?;
         self.startup_dispatched(startup_sample);
         crate::startup_preparation::Attempt::accepted(
             &mut preparation,
@@ -2640,6 +2703,7 @@ impl DaemonLoop {
             &maps,
             starttime,
             None,
+            RebindAdmission::Teardown,
         );
         self.rebind_jobs.close();
         dispatched?;
@@ -3328,6 +3392,7 @@ impl DaemonLoop {
                             &maps,
                             maps_starttime,
                             preparation,
+                            RebindAdmission::Operator,
                         ) {
                             self.set_process_event(
                                 plan,
@@ -5973,6 +6038,146 @@ mod parallel_tests {
         (daemon, plan, context)
     }
 
+    #[test]
+    fn operator_pause_publishes_its_own_sound_state_and_keeps_a_running_worker() {
+        use crate::management::{
+            classify_installed_health, verify_status_bytes, Health, ResidentAdmission,
+        };
+
+        let (mut daemon, plan, current) = fixture("com.qinggan.app.setting.admission_health");
+        let (_, _, next) = fixture("com.qinggan.app.setting.admission_blocked_worker");
+        daemon.status.startup_mode = plan::Startup::Interface;
+        // Establish the already healthy installation before the operator holds admissions.
+        daemon.set_process_event(
+            &plan,
+            &current.process,
+            status::InjectionState::Active,
+            "agent-ready",
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::new("status.json");
+        let published = |daemon: &DaemonLoop| {
+            assert!(daemon.status.write_atomic_in(directory.path(), name));
+            let bytes = std::fs::read(directory.path().join(name)).unwrap();
+            let json = String::from_utf8_lossy(&bytes).into_owned();
+            let verified = verify_status_bytes(
+                &bytes,
+                &daemon.status.release_identity,
+                &daemon.status.manifest_sha256,
+                &daemon.status.generation_id,
+                &daemon.status.catalog_sha256,
+                plan::Startup::Interface,
+                true,
+            );
+            (json, verified)
+        };
+        let class = |verified: &Result<ResidentAdmission, String>, recovery| {
+            classify_installed_health(
+                matches!(verified, Ok(ResidentAdmission::Paused)),
+                verified.is_err(),
+                recovery,
+            )
+        };
+        let (json, verified) = published(&daemon);
+        assert!(json.contains("\"state\":\"ready\",\"injectionAdmission\":\"open\""));
+        assert_eq!(verified, Ok(ResidentAdmission::Open));
+        assert_eq!(class(&verified, true), Health::Healthy);
+        let (release, wait) = mpsc::channel();
+        let (finished, observation) = mpsc::channel();
+        let current_pid = current.retry.pid;
+        daemon
+            .injection_jobs
+            .dispatch(current_pid, current, move || {
+                wait.recv().unwrap();
+                finished.send(()).unwrap();
+                injector::BootstrapOutcome {
+                    result: injector::InjectResult::Pending,
+                    record: None,
+                    downlink: None,
+                    binding: None,
+                    failure: None,
+                }
+            })
+            .unwrap_or_else(|_| panic!("initial worker rejected"));
+
+        // The record is the only source of the hold; a repeated value changes nothing.
+        assert!(daemon.apply_injection_admission(Ok(true)));
+        assert!(!daemon.apply_injection_admission(Ok(true)));
+        assert!(daemon.injection_jobs.contains(current_pid));
+        assert!(daemon.rebind_jobs.admission_paused());
+        assert!(!daemon.rebind_jobs.admissions_open());
+        let next_pid = next.retry.pid;
+        let (next, _) = daemon
+            .injection_jobs
+            .dispatch(next_pid, next, || {
+                panic!("paused admission launched a new worker")
+            })
+            .expect_err("paused admission must reject an actual dispatch");
+        let (json, verified) = published(&daemon);
+        assert!(
+            json.contains("\"state\":\"paused\",\"injectionAdmission\":\"paused\""),
+            "{json}"
+        );
+        assert_eq!(verified, Ok(ResidentAdmission::Paused));
+        // A hold needs no recovery and never depends on the recovery authority.
+        assert_eq!(class(&verified, true), Health::Paused);
+        assert_eq!(class(&verified, false), Health::Paused);
+        // A real fault keeps its own state and outranks the hold.
+        daemon.status.daemon_state = "degraded".into();
+        let (json, verified) = published(&daemon);
+        assert!(json.contains("\"state\":\"degraded\",\"injectionAdmission\":\"paused\""));
+        assert_eq!(
+            verified.unwrap_err(),
+            "status.json daemon is not ready: state=degraded"
+        );
+        daemon.status.daemon_state = "ready".into();
+
+        // Product operations only close and reopen queues; neither lifts the hold.
+        daemon.rebind_jobs.close();
+        daemon.rebind_jobs.reopen();
+        assert!(daemon.rebind_jobs.admission_paused());
+        assert!(!daemon.rebind_jobs.admissions_open());
+        // An unreadable record cannot prove a hold: it admits, is reported once
+        // and is never published as a pause.
+        assert!(
+            daemon.apply_injection_admission(Err("read injection-admission.json: denied".into()))
+        );
+        assert_eq!(
+            daemon.status.admission_read_failure.as_deref(),
+            Some("read injection-admission.json: denied")
+        );
+        let (json, verified) = published(&daemon);
+        assert!(json.contains("\"state\":\"ready\",\"injectionAdmission\":\"open\""));
+        assert_eq!(verified, Ok(ResidentAdmission::Open));
+        assert!(
+            !daemon.apply_injection_admission(Err("read injection-admission.json: denied".into()))
+        );
+        assert!(!daemon.apply_injection_admission(Ok(false)));
+        assert_eq!(daemon.status.admission_read_failure, None);
+
+        // The running worker was never touched by the hold.
+        assert!(daemon.injection_jobs.contains(current_pid));
+        release.send(()).unwrap();
+        observation.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert!(daemon.apply_injection_admission(Ok(true)));
+        assert!(daemon.apply_injection_admission(Ok(false)));
+        assert!(daemon.rebind_jobs.admissions_open());
+        daemon
+            .injection_jobs
+            .dispatch(next_pid, next, || injector::BootstrapOutcome {
+                result: injector::InjectResult::Pending,
+                record: None,
+                downlink: None,
+                binding: None,
+                failure: None,
+            })
+            .unwrap_or_else(|_| panic!("released admission still rejected"));
+        let (json, verified) = published(&daemon);
+        assert!(json.contains("\"state\":\"ready\",\"injectionAdmission\":\"open\""));
+        assert_eq!(verified, Ok(ResidentAdmission::Open));
+        assert_eq!(class(&verified, true), Health::Healthy);
+    }
     #[test]
     fn pending_cluster_preserves_live_bootstrap_and_admission_state() {
         let (mut daemon, plan, context) = fixture("com.qinggan.app.setting.pending_cluster");

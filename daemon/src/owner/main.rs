@@ -106,6 +106,13 @@ fn run() -> stdio::Result<()> {
                 &mut stdio::stdout().lock(),
             )
         }
+        cli::Mode::InjectionAdmission(paused) => {
+            return cli::save_injection_admission(
+                Path::new(config::ROOT_ZONE),
+                paused,
+                &mut stdio::stdout().lock(),
+            )
+        }
         cli::Mode::Resident => (),
     }
     unsafe {
@@ -547,15 +554,19 @@ fn client_command_allowed(
     command: &voboost_contract::runtime_owner::Command,
 ) -> bool {
     match role {
+        // The injection host never writes the operator-owned startup intent or
+        // admission record, not even through its management CLI.
         NativeExecutableRole::Inject => !matches!(
             command,
             voboost_contract::runtime_owner::Command::SetStartup { .. }
+                | voboost_contract::runtime_owner::Command::SetInjectionAdmission { .. }
         ),
         NativeExecutableRole::Daemon => matches!(
             command,
             voboost_contract::runtime_owner::Command::ReadLogSession {}
                 | voboost_contract::runtime_owner::Command::ReadNativeCan { .. }
                 | voboost_contract::runtime_owner::Command::SetStartup { .. }
+                | voboost_contract::runtime_owner::Command::SetInjectionAdmission { .. }
         ),
         _ => false,
     }
@@ -879,5 +890,44 @@ mod client_authorization_tests {
             NativeExecutableRole::Install,
             &Command::ReadLogSession {}
         ));
+    }
+
+    /// The admission hold is owner-written state: only the signed daemon CLI
+    /// may request it, and it binds no producer incarnation.
+    #[test]
+    fn injection_admission_is_a_daemon_cli_command_without_producer_binding() {
+        for paused in [true, false] {
+            let command = Command::SetInjectionAdmission { paused };
+            assert!(client_command_allowed(
+                NativeExecutableRole::Daemon,
+                &command
+            ));
+            assert!(!client_command_allowed(
+                NativeExecutableRole::Inject,
+                &command
+            ));
+            for role in [
+                NativeExecutableRole::Install,
+                NativeExecutableRole::Restore,
+                NativeExecutableRole::Uninstall,
+                NativeExecutableRole::Selinux,
+            ] {
+                assert!(!client_command_allowed(role, &command));
+            }
+            assert!(!producer_required(&command));
+            assert!(Request::decode(
+                &serde_json::to_vec(&serde_json::json!({
+                    "schemaVersion": SCHEMA,
+                    "session": "a".repeat(32),
+                    "requestId": 1,
+                    "command": { "operation": "set-injection-admission", "paused": paused }
+                }))
+                .unwrap()
+            )
+            .is_ok());
+        }
+        assert!(producer_required(&Command::SetStartup {
+            startup: "none".into()
+        }));
     }
 }

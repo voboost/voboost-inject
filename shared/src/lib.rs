@@ -14,6 +14,7 @@ pub mod early_none_gate;
 pub mod fixed_process;
 pub mod installed_apk;
 pub mod installed_state;
+pub mod injection_admission;
 pub mod lifecycle_file;
 pub mod mount_policy_transaction;
 pub mod native_executable_signature;

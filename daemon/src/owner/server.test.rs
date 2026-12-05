@@ -679,6 +679,155 @@ fn startup_save_during_product_operation_preserves_current_boot_and_stamps_next_
     assert_eq!(store.startup_session().unwrap(), session_before);
 }
 #[test]
+fn injection_admission_record_is_owner_written_private_and_bound_to_the_running_boot() {
+    let root = root();
+    let directory = Directory::open(root.path()).unwrap();
+    directory
+        .write_atomic(
+            "voboost.json",
+            br#"{"releaseIdentity":"1.0.0-beta1"}"#,
+            0o600,
+        )
+        .unwrap();
+    // One saved user choice: the record names this revision without changing it.
+    let plan = stamped_off(
+        r#"{"schemaVersion":2,"userRevision":0,"fieldRevisions":{},"startup":"interface","agents":{"agent":{"enabled":true,"options":{"value":"on"}}}}"#,
+        "agent",
+        "value",
+    );
+    directory
+        .write_atomic("agents.json", plan.as_bytes(), 0o600)
+        .unwrap();
+    let mut store = Store::new(root.path(), SESSION).unwrap();
+    let boot = "11111111-1111-4111-8111-111111111111";
+    store.initialize_native(boot).unwrap();
+    let session_before = store.startup_session().unwrap();
+    let path = root
+        .path()
+        .join("run")
+        .join(voboost_shared::injection_admission::FILE);
+    // No operator request, no record: the default admits new work.
+    assert!(!path.exists());
+    assert!(matches!(
+        call(
+            &mut store,
+            SESSION,
+            Command::SetInjectionAdmission { paused: true }
+        ),
+        Outcome::InjectionAdmissionSaved {
+            paused: true,
+            user_revision: 1,
+            ref installed_version
+        } if installed_version == "1.0.0-beta1"
+    ));
+    let paused = fs::read(&path).unwrap();
+    assert_eq!(
+        paused,
+        br#"{"schemaVersion":1,"paused":true,"bootId":"11111111-1111-4111-8111-111111111111","userRevision":1}"#
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(root.path().join("run"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(voboost_shared::injection_admission::paused(Some(&paused), boot).unwrap());
+    // The same bytes never apply to another boot.
+    assert!(!voboost_shared::injection_admission::paused(
+        Some(&paused),
+        "22222222-2222-4222-8222-222222222222"
+    )
+    .unwrap());
+    // An admission request is not a user configuration change.
+    assert_eq!(
+        directory.read_trusted("agents.json", 4096, 0o600).unwrap(),
+        plan.as_bytes()
+    );
+    // The running startup session of the owner is not an operator admission request.
+    assert_eq!(store.startup_session().unwrap(), session_before);
+    assert!(matches!(
+        call(
+            &mut store,
+            SESSION,
+            Command::SetInjectionAdmission { paused: false }
+        ),
+        Outcome::InjectionAdmissionSaved {
+            paused: false,
+            user_revision: 1,
+            ..
+        }
+    ));
+    let resumed = fs::read(&path).unwrap();
+    assert_eq!(
+        resumed,
+        br#"{"schemaVersion":1,"paused":false,"bootId":"11111111-1111-4111-8111-111111111111","userRevision":1}"#
+    );
+    assert!(!voboost_shared::injection_admission::paused(Some(&resumed), boot).unwrap());
+    // A later request of the next boot replaces the stale record wholesale.
+    store.native_boot = Some("22222222-2222-4222-8222-222222222222".into());
+    store
+        .set_injection_admission(true, "22222222-2222-4222-8222-222222222222")
+        .unwrap();
+    assert!(voboost_shared::injection_admission::paused(
+        Some(&fs::read(&path).unwrap()),
+        "22222222-2222-4222-8222-222222222222"
+    )
+    .unwrap());
+}
+#[test]
+fn injection_admission_requires_an_installed_product_and_a_saved_plan() {
+    let root = root();
+    let mut store = Store::new(root.path(), SESSION).unwrap();
+    let boot = "11111111-1111-4111-8111-111111111111";
+    store.initialize_native(boot).unwrap();
+    assert!(matches!(
+        call(
+            &mut store,
+            SESSION,
+            Command::SetInjectionAdmission { paused: true }
+        ),
+        Outcome::Unavailable {}
+    ));
+    let path = root
+        .path()
+        .join("run")
+        .join(voboost_shared::injection_admission::FILE);
+    assert!(!path.exists());
+    let directory = Directory::open(root.path()).unwrap();
+    directory
+        .write_atomic(
+            "voboost.json",
+            br#"{"releaseIdentity":"1.0.0-beta1"}"#,
+            0o600,
+        )
+        .unwrap();
+    assert!(store.set_injection_admission(true, boot).is_err());
+    assert!(!path.exists());
+    directory
+        .write_atomic(
+            "agents.json",
+            br#"{"schemaVersion":2,"userRevision":0,"fieldRevisions":{},"startup":"interface","agents":{}}"#,
+            0o600,
+        )
+        .unwrap();
+    store.set_injection_admission(true, boot).unwrap();
+    assert!(path.exists());
+    // The owner identity of the record never changes for a foreign boot id.
+    assert!(store
+        .set_injection_admission(true, "not-a-boot-id")
+        .is_err());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        br#"{"schemaVersion":1,"paused":true,"bootId":"11111111-1111-4111-8111-111111111111","userRevision":0}"#
+    );
+}
+#[test]
 fn log_session_is_live_writer_authority_and_does_not_advance_sequence() {
     let root = root();
     let mut store = Store::new(root.path(), SESSION).unwrap();

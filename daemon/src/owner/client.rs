@@ -20,6 +20,11 @@ enum ClientOutcome {
         startup: String,
         installed_version: String,
     },
+    InjectionAdmissionSaved {
+        paused: bool,
+        user_revision: u64,
+        installed_version: String,
+    },
     LogSession {
         boot_id: String,
         writer_id: String,
@@ -45,6 +50,15 @@ impl From<ClientOutcome> for voboost_contract::runtime_owner::Outcome {
                 installed_version,
             } => Self::StartupSaved {
                 startup,
+                installed_version,
+            },
+            ClientOutcome::InjectionAdmissionSaved {
+                paused,
+                user_revision,
+                installed_version,
+            } => Self::InjectionAdmissionSaved {
+                paused,
+                user_revision,
                 installed_version,
             },
             ClientOutcome::LogSession {
@@ -84,6 +98,7 @@ mod tests {
             serde_json::json!({"status":"ready"}),
             serde_json::json!({"status":"native-can","value":{}}),
             serde_json::json!({"status":"startup-saved","startup":"none","installedVersion":"1.0.0-beta1"}),
+            serde_json::json!({"status":"injection-admission-saved","paused":true,"userRevision":7,"installedVersion":"1.0.0-beta1"}),
             serde_json::json!({"status":"log-session","bootId":"11111111-1111-4111-8111-111111111111","writerId":"a".repeat(32),"sequence":0}),
             serde_json::json!({"status":"config","bytes":null}),
             serde_json::json!({"status":"startup-session","bytes":null}),

@@ -48,7 +48,7 @@ Evidence boundary: Host inode and link checks; Android SELinux labels are not ex
 
 ### Requirement: Runtime status identity is explicit and current
 
-The daemon SHALL serialize `status.json` as compact canonical schema-1 JSON with one terminal LF. Its exact top-level fields SHALL be `schemaVersion`, canonical product SemVer string `releaseIdentity`, exact active `manifestSha256`, current `generationId`, `catalogSha256`, `startupMode`, readiness flags and injections. It SHALL NOT publish a separate daemon component version or the legacy nested channel/base/beta identity. `startupMode` SHALL be `interface`, `hidden`, or `none`; `killed=true` is intentional only with `none`, while the other two modes require false. The obsolete unassigned `manifest` alias SHALL not be emitted. Unknown fields and a missing or non-current schema SHALL fail closed at strict consumers. For intentional `none` with `killed=true`, installed management SHALL accept retained injection observations without requiring injection liveness; canonical shape, current authority, ready state, kill-switch agreement, panic quarantine and package-execution admission SHALL remain strict. Interface and hidden health SHALL continue to require healthy injection observations.
+The daemon SHALL serialize `status.json` as compact canonical schema-1 JSON with one terminal LF. Its exact top-level fields SHALL be `schemaVersion`, canonical product SemVer string `releaseIdentity`, exact active `manifestSha256`, current `generationId`, `catalogSha256`, `startupMode`, readiness flags and injections. It SHALL NOT publish a separate daemon component version or the legacy nested channel/base/beta identity. `startupMode` SHALL be `interface`, `hidden`, or `none`; `killed=true` is intentional only with `none`, while the other two modes require false. The obsolete unassigned `manifest` alias SHALL not be emitted. Unknown fields and a missing or non-current schema SHALL fail closed at strict consumers. For intentional `none` with `killed=true`, installed management SHALL accept retained injection observations without requiring injection liveness; canonical shape, current authority, ready state, kill-switch agreement, panic quarantine and package-execution admission SHALL remain strict. Interface and hidden health SHALL continue to require healthy injection observations, except that `waiting` observations are accepted under an active operator admission hold.
 
 #### Scenario: Status is serialized for a product beta
 
@@ -104,6 +104,62 @@ Maps: Requirement `Runtime status identity is explicit and current`; Scenario `A
 Preconditions: The host test mutates authority fields, shape, readiness, killed, panic and canonical bytes of a none document.
 Observable result: Each invalid document is rejected.
 Evidence boundary: Host byte verifier only; filesystem provenance and APK execution receipt admission are separate gates.
+
+### Requirement: Operator admission hold is published explicitly
+
+`status.json` SHALL carry the explicit top-level field `injectionAdmission` with the value `open` or `paused` directly after `state`. A sound daemon with a hold SHALL publish `state=paused`; a fault SHALL keep its own state with either admission value. Strict consumers SHALL reject a `ready` or `paused` state that contradicts `injectionAdmission`, and SHALL reject a failed, degraded, quarantined or unverified observation under a hold while accepting `active` and `waiting` observations. Installed management SHALL report a hold as its own health class `paused` with `recoveryStatus=managed` and `startupControlAvailable=true`; any observed failure SHALL outrank it with the existing degraded or unrecoverable classification.
+
+#### Scenario: A sound daemon publishes its hold
+
+- **WHEN** the resident holds admissions without a fault and then a fault appears
+- **THEN** the status changes from `state=ready` with `injectionAdmission=open` to `state=paused` with `injectionAdmission=paused` while its injection rows stay unchanged, and the fault publishes `degraded` with `injectionAdmission=paused`
+
+#### Scenario: A hold is verified as its own class
+
+- **WHEN** installed management verifies a paused document with active, waiting, failed or quarantined observations, or a state that contradicts the admission field
+- **THEN** only active and waiting observations pass as the `paused` class with managed recovery and startup control, contradictions and faulty observations are rejected, and a reported failure is still classified degraded or unrecoverable
+
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject status::tests::operator_hold_publishes_explicit_admission_without_touching_rows -- --exact
+
+Gate contract: The status publishes the hold explicitly.
+Maps: Requirement `Operator admission hold is published explicitly`; Scenario `A sound daemon publishes its hold`.
+Preconditions: The production status type holds one active injection and changes its admission and daemon state.
+Observable result: `injectionAdmission` directly follows `state` with `open`, a hold publishes `state=paused` with unchanged rows and flags, and a fault publishes `degraded` while the hold stays explicit.
+Evidence boundary: Host serialization only; resident publication and installer transport are not exercised.
+
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject runtime::parallel_tests::operator_pause_publishes_its_own_sound_state_and_keeps_a_running_worker -- --exact
+
+Gate contract: The resident loop publishes a verified hold.
+Maps: Requirement `Operator admission hold is published explicitly`; Scenarios `A sound daemon publishes its hold`, `A hold is verified as its own class`.
+Preconditions: A real daemon loop has a healthy verified status and one blocked injection worker.
+Observable result: The hold publishes `state=paused` with `injectionAdmission=paused`, which the installed-management verifier accepts as its own class, and a daemon fault publishes `degraded`, which the same verifier rejects.
+Evidence boundary: Host daemon loop and byte verifier only; no device status file or installer is involved.
+
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject management::tests::paused_status_is_its_own_class_and_accepts_only_unadmitted_targets -- --exact
+
+Gate contract: A hold accepts only active and unadmitted targets.
+Maps: Requirement `Operator admission hold is published explicitly`; Scenario `A hold is verified as its own class`.
+Preconditions: Correlated paused documents carry active, waiting, failed, degraded, quarantined and unverified observations.
+Observable result: Active and waiting observations pass as the paused admission, every faulty observation is rejected.
+Evidence boundary: Host byte verifier only; the resident that produces such rows is separate evidence.
+
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject management::tests::published_state_and_admission_field_must_agree -- --exact
+
+Gate contract: The published state and the admission field agree.
+Maps: Requirement `Operator admission hold is published explicitly`; Scenario `A hold is verified as its own class`.
+Preconditions: Correlated documents combine each admitted state with each admission value.
+Observable result: `ready` with `open` and `paused` with `paused` are accepted, a contradiction is rejected, and a fault keeps its own state with either admission value.
+Evidence boundary: Host byte verifier only; no resident is involved.
+
+# Gate: cargo test --manifest-path daemon/Cargo.toml --bin voboost-inject management::tests::paused_hold_is_classified_apart_from_failures_and_never_needs_recovery -- --exact
+
+Gate contract: A hold is its own class and never needs recovery.
+Maps: Requirement `Operator admission hold is published explicitly`; Scenario `A hold is verified as its own class`.
+Preconditions: The production classification functions receive a hold with and without failures and with and without recovery authority.
+Observable result: A hold without failures is the `paused` class, keeps startup control and reports managed recovery regardless of the recovery authority, and any failure is classified degraded or unrecoverable.
+Evidence boundary: Host classification functions only; the installed inspection that reports these fields is separate evidence.
+
+# Unverified: Operator admission hold live acceptance
 
 ### Requirement: Logs are canonical, structured and bounded
 
@@ -803,3 +859,12 @@ Maps: Requirement `Startup preparation logs retain bounded owner-clock observati
 Preconditions: An actual runtime fixture dispatches a bootstrap with no preparation observation.
 Observable result: The existing injection job owner admits the target and drains normally.
 Evidence boundary: Host production diagnostic/cache/logging or worker-admission path only. Android early-start scheduling, physical process birth, backend CAN execution and vehicle latency require separate runtime evidence; no status-wire extension or new admission policy is implied.
+
+## Unverified
+
+### Unverified: Operator admission hold live acceptance
+
+Maps: Requirement `Operator admission hold is published explicitly`; Scenarios `A sound daemon publishes its hold`, `A hold is verified as its own class`.
+Unavailable observation: The installed inspection reporting `health=paused` from a resident `status.json` on a device and the installer presenting that class.
+Reason: The status emitter and the byte verifier have host gates, but no device has published a hold for the packaged installed-management CLI.
+Required environment or artifact: One signed candidate kit with a paused resident on an owned Android Enforcing machine and the packaged installer CLI.

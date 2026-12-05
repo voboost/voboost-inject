@@ -44,6 +44,7 @@ mod owner_peer;
 pub use voboost_shared::fixed_process;
 pub mod generation;
 mod generation_layout;
+mod injection_admission;
 mod injection_jobs;
 pub mod injector;
 mod installed_product;

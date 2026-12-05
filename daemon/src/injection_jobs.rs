@@ -18,6 +18,8 @@ pub(crate) struct CompletionTiming {
 pub(crate) struct Jobs<C, R> {
     active: BTreeMap<i32, Job<C, R>>,
     closed: bool,
+    /// Operator hold on new admissions for the running boot.
+    admission_paused: bool,
 }
 
 impl<C, R> Default for Jobs<C, R> {
@@ -25,6 +27,7 @@ impl<C, R> Default for Jobs<C, R> {
         Self {
             active: BTreeMap::new(),
             closed: false,
+            admission_paused: false,
         }
     }
 }
@@ -39,9 +42,19 @@ impl<C, R: Send + 'static> Jobs<C, R> {
     pub(crate) fn contexts(&self) -> impl Iterator<Item = &C> {
         self.active.values().map(|job| &job.context)
     }
+    /// New work is admitted only when no safety fence closed the queue and
+    /// no operator hold is active.
     pub(crate) fn admissions_open(&self) -> bool {
-        !self.closed
+        !self.closed && !self.admission_paused
     }
+    pub(crate) fn admission_paused(&self) -> bool {
+        self.admission_paused
+    }
+    pub(crate) fn set_admission_paused(&mut self, paused: bool) {
+        self.admission_paused = paused;
+    }
+    /// Clear a safety fence or a maintenance bracket. The operator hold is
+    /// independent state and survives this.
     pub(crate) fn reopen(&mut self) {
         if !self.closed {
             return;
@@ -59,7 +72,29 @@ impl<C, R: Send + 'static> Jobs<C, R> {
         context: C,
         operation: impl FnOnce() -> R + Send + 'static,
     ) -> Result<(), (C, String)> {
-        if self.closed || pid <= 0 || self.contains(pid) {
+        self.dispatch_if(pid, context, operation, Self::admissions_open)
+    }
+
+    /// Explicit teardown of an already injected process, used by uninstall
+    /// cache maintenance. The operator hold stops new agent admissions, not
+    /// this owner work; a closed queue still refuses.
+    pub(crate) fn dispatch_teardown(
+        &mut self,
+        pid: i32,
+        context: C,
+        operation: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<(), (C, String)> {
+        self.dispatch_if(pid, context, operation, |jobs| !jobs.closed)
+    }
+
+    fn dispatch_if(
+        &mut self,
+        pid: i32,
+        context: C,
+        operation: impl FnOnce() -> R + Send + 'static,
+        admits: impl FnOnce(&Self) -> bool,
+    ) -> Result<(), (C, String)> {
+        if !admits(self) || pid <= 0 || self.contains(pid) {
             return Err((
                 context,
                 "injection admission closed or PID already owned".into(),
@@ -132,6 +167,71 @@ impl<C, R> Drop for Jobs<C, R> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admission_pause_rejects_new_workers_and_leaves_a_running_worker_alone() {
+        let mut jobs = super::Jobs::default();
+        let (send, recv) = std::sync::mpsc::channel();
+        jobs.dispatch(101, (), move || recv.recv().unwrap())
+            .unwrap();
+        jobs.set_admission_paused(true);
+        assert!(jobs.admission_paused());
+        assert!(jobs.contains(101));
+        assert!(!jobs.admissions_open());
+        assert!(jobs
+            .dispatch(102, (), || panic!("paused queue started another worker"))
+            .is_err());
+        send.send(7).unwrap();
+        assert_eq!(collect_all(&mut jobs).len(), 1);
+        jobs.set_admission_paused(false);
+        assert!(!jobs.admission_paused());
+        assert!(jobs.dispatch(102, (), || 8).is_ok());
+        assert_eq!(collect_all(&mut jobs).len(), 1);
+    }
+
+    /// A safety fence outranks the operator hold in both directions: it keeps
+    /// the queue closed after the hold is lifted, and a lifted fence does not
+    /// lift the hold. Product operations that only close and reopen queues
+    /// therefore never resume a paused installation.
+    #[test]
+    fn safety_fence_wins_over_the_pause_and_the_pause_survives_reopen() {
+        let mut jobs = super::Jobs::default();
+        jobs.set_admission_paused(true);
+        jobs.close();
+        jobs.set_admission_paused(false);
+        assert!(!jobs.admission_paused());
+        assert!(!jobs.admissions_open());
+        jobs.set_admission_paused(true);
+        jobs.reopen();
+        assert!(jobs.admission_paused());
+        assert!(!jobs.admissions_open());
+        assert!(jobs
+            .dispatch(7, (), || panic!("reopen resumed a paused queue"))
+            .is_err());
+        jobs.set_admission_paused(false);
+        assert!(jobs.admissions_open());
+        jobs.close();
+        jobs.set_admission_paused(true);
+        jobs.reopen();
+        jobs.close();
+        jobs.reopen();
+        assert!(jobs.admission_paused());
+    }
+
+    #[test]
+    fn explicit_teardown_dispatch_ignores_only_the_operator_hold() {
+        let mut jobs = super::Jobs::default();
+        jobs.set_admission_paused(true);
+        assert!(jobs.dispatch_teardown(5, (), || 1).is_ok());
+        assert!(jobs.contains(5));
+        assert!(jobs
+            .dispatch_teardown(5, (), || panic!("PID is still owned"))
+            .is_err());
+        assert_eq!(collect_all(&mut jobs).len(), 1);
+        jobs.close();
+        assert!(jobs.dispatch_teardown(6, (), || 2).is_err());
+        assert!(jobs.dispatch_teardown(0, (), || 2).is_err());
+    }
+
     #[test]
     fn reopening_an_open_queue_preserves_a_running_job() {
         let mut jobs = super::Jobs::default();

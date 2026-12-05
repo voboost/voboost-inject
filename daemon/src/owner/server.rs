@@ -502,6 +502,13 @@ impl Store {
                     .clone()
                     .ok_or_else(|| invalid("startup boot unavailable"))?,
             )?,
+            Command::SetInjectionAdmission { paused } => self.set_injection_admission(
+                paused,
+                &self
+                    .native_boot
+                    .clone()
+                    .ok_or_else(|| invalid("injection admission boot unavailable"))?,
+            )?,
             Command::ReadNativeCan { .. } => Outcome::Unavailable {},
             Command::ReadLogSession {} => {
                 let logger = self
@@ -822,26 +829,43 @@ impl Store {
         }
     }
 
+    /// The owner is the only writer of the admission record and the running
+    /// boot owns it. No product operation rewrites it; a reboot ignores it.
+    fn set_injection_admission(&mut self, paused: bool, boot_id: &str) -> io::Result<Outcome> {
+        let root = Directory::open(&self.root)?;
+        let installed_version = installed_release_identity(&root)?;
+        let bytes = self
+            .config()?
+            .ok_or_else(|| invalid("configuration unavailable"))?;
+        validate_config(&bytes)?;
+        let user_revision = desired::Config::decode(&bytes)?.user_revision;
+        let admission =
+            voboost_shared::injection_admission::Admission::new(paused, boot_id, user_revision)
+                .map_err(|error| invalid(&error))?;
+        let run = root.open_or_create_child_with_mode("run", 0o755)?;
+        run.validate_owner_mode(
+            unsafe { libc::geteuid() },
+            unsafe { libc::getegid() },
+            0o755,
+        )?;
+        run.write_atomic(
+            voboost_shared::injection_admission::FILE,
+            &admission.encode().map_err(|error| invalid(&error))?,
+            0o600,
+        )?;
+        Ok(Outcome::InjectionAdmissionSaved {
+            paused,
+            user_revision,
+            installed_version,
+        })
+    }
+
     fn set_startup(&mut self, startup: &str, boot_id: &str) -> io::Result<Outcome> {
         if !matches!(startup, "none" | "hidden" | "interface") {
             return Err(invalid("startup mode rejected"));
         }
         let root = Directory::open(&self.root)?;
-        let manifest = root.read_trusted(
-            "voboost.json",
-            voboost_contract::release::MAX_MANIFEST_BYTES,
-            0o600,
-        )?;
-        let manifest: crate::strict_json::StrictValue =
-            serde_json::from_slice(&manifest).map_err(io::Error::other)?;
-        let version = manifest
-            .0
-            .get("releaseIdentity")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| invalid("installed version unavailable"))?;
-        if !semver::Version::parse(version).is_ok_and(|v| v.to_string() == version) {
-            return Err(invalid("installed version invalid"));
-        }
+        let installed_version = installed_release_identity(&root)?;
         let bytes = self
             .config()?
             .ok_or_else(|| invalid("configuration unavailable"))?;
@@ -878,7 +902,6 @@ impl Store {
             .user_revision
             .checked_add(1)
             .ok_or_else(|| invalid("desired revision exhausted"))?;
-        let installed_version = version.to_string();
         self.save_desired(
             &voboost_contract::desired::Field::Startup,
             &startup.into(),
@@ -895,6 +918,24 @@ impl Store {
             installed_version,
         })
     }
+}
+fn installed_release_identity(root: &Directory) -> io::Result<String> {
+    let manifest = root.read_trusted(
+        "voboost.json",
+        voboost_contract::release::MAX_MANIFEST_BYTES,
+        0o600,
+    )?;
+    let manifest: crate::strict_json::StrictValue =
+        serde_json::from_slice(&manifest).map_err(io::Error::other)?;
+    let version = manifest
+        .0
+        .get("releaseIdentity")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("installed version unavailable"))?;
+    if !semver::Version::parse(version).is_ok_and(|v| v.to_string() == version) {
+        return Err(invalid("installed version invalid"));
+    }
+    Ok(version.to_string())
 }
 fn validate_startup_session(bytes: &str) -> io::Result<()> {
     #[derive(serde::Deserialize)]
