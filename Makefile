@@ -665,6 +665,12 @@ CMAKE ?= cmake
 # changes before compilation. Source preparation accepts only the clean pinned
 # checkout or the byte-exact patched state.
 PATCHES_DIR ?= $(CURDIR)/patches
+# LSPlant's C++23 module sources import the `std` module that CMake synthesizes
+# from the compiler's standard library. CMake 4.5.1 on a Linux host picks the
+# host libstdc++ 15 for that synthesis, which needs the C23 <stdbit.h> the
+# runner's libc lacks. Pin libc++ explicitly for the LSPlant configure only:
+# it is the NDK's c++_static runtime on every host. Dobby keeps the plain flags.
+LSPLANT_CXXFLAGS := $(REPRO_CFLAGS) -stdlib=libc++
 
 # ---- build third-party natives from source (Dobby + LSPlant) ----
 # Wired CMake build of the LSPlant/Dobby git submodules into prebuilt/<abi>/.
@@ -673,7 +679,8 @@ PATCHES_DIR ?= $(CURDIR)/patches
 # which conflicts with the in-process system libc++ on Android 9).
 #
 # LSPlant: built from source for BOTH ABIs (C++23 modules need Ninja; -flto off;
-# LOG_DISABLED at dir scope; c++_static via the NDK toolchain, NOT
+# LOG_DISABLED at dir scope; c++_static via the NDK toolchain plus an explicit
+# -stdlib=libc++ for the std-module synthesis (LSPLANT_CXXFLAGS), NOT
 # -DLSPLANT_STANDALONE=ON which calls find_package(cxx) missing in NDK r29).
 #
 # Dobby: built from source for arm64-v8a. armeabi-v7a is NOT built here. The
@@ -719,7 +726,7 @@ build-third-party: test-third-party-source-contract
 	    -DCMAKE_TOOLCHAIN_FILE=$(CMAKE_TOOLCHAIN) \
 	    -DANDROID_ABI=$${abi} -DANDROID_PLATFORM=android-28 \
 	    -DANDROID_STL=c++_static -DLSPLANT_BUILD_SHARED=OFF \
-	    -DCMAKE_C_FLAGS="$(REPRO_CFLAGS)" -DCMAKE_CXX_FLAGS="$(REPRO_CFLAGS)" \
+	    -DCMAKE_C_FLAGS="$(REPRO_CFLAGS)" -DCMAKE_CXX_FLAGS="$(LSPLANT_CXXFLAGS)" \
 	    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_BUILD_TYPE=Release >/dev/null \
 	    || { echo "build-third-party: LSPlant configure failed for $${abi}" >&2; exit 1; }; \
 	  printf '%s\n' "$(CMAKE_TOOLCHAIN)" > "$(THIRD_PARTY_BUILD)/$${abi}/lsplant/toolchain.path"; \
