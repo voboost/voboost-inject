@@ -30,7 +30,6 @@
 
 # Platform Gates
 
-- For OEM behavior research, use the locally retained OEM corpus instead of pulling and decompiling device APKs again. Its location is configured outside the repository. Start with `docs/00-index.md` and `tools/rag/README.md`; bind findings to the exact firmware and retained artifact identity, and do not treat decompiled evidence as runtime proof.
 - `check-prebuilt` rejects native payloads linked to `libc++_shared.so`; both `arm64-v8a` and `armeabi-v7a` outputs are release inputs.
 - The root zone is `/data/voboost`; daemon logs are files under `logs/`, not a logcat contract.
 - Host builds and permissive emulators do not prove ptrace, injection, SELinux Enforcing, init-hook, OTA, or vehicle readiness. Record those gates separately.
