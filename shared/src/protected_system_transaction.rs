@@ -421,14 +421,19 @@ fn remount_filesystem(boundary: &MountBoundary, read_only: bool) -> Result<(), S
             {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statfs(target.as_ptr(), &mut stats) } != 0 {
-                return Err(format!(
-                    "verify remount flags: {}",
-                    std::io::Error::last_os_error()
-                ));
+            #[cfg(target_os = "android")]
+            {
+                let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statfs(target.as_ptr(), &mut stats) } != 0 {
+                    return Err(format!(
+                        "verify remount flags: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                Ok(stats.f_flags & libc::ST_RDONLY != 0)
             }
-            Ok(stats.f_flags & libc::ST_RDONLY != 0)
+            #[cfg(target_os = "linux")]
+            statvfs_read_only(target)
         }
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         {
@@ -436,6 +441,26 @@ fn remount_filesystem(boundary: &MountBoundary, read_only: bool) -> Result<(), S
             Err("remount is unsupported on this host".into())
         }
     })
+}
+
+/// `ST_RDONLY` of `statvfs(3)`; `libc` does not declare it for Linux.
+#[cfg(target_os = "linux")]
+const ST_RDONLY: libc::c_ulong = 1;
+
+/// Report whether the filesystem holding `target` is mounted read-only.
+///
+/// Linux `libc` keeps `statfs.f_flags` private on the 64-bit glibc targets, so the
+/// host reads the same kernel flag through `statvfs(3)`; Android keeps `statfs`.
+#[cfg(target_os = "linux")]
+pub fn statvfs_read_only(target: &std::ffi::CStr) -> Result<bool, String> {
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(target.as_ptr(), &mut stats) } != 0 {
+        return Err(format!(
+            "verify remount flags: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(stats.f_flag & ST_RDONLY != 0)
 }
 
 fn remount_with(
@@ -1314,6 +1339,14 @@ mod tests {
         ))
         .unwrap_err()
         .contains("Permission denied"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statvfs_read_only_observes_a_writable_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let target = std::ffi::CString::new(root.path().as_os_str().as_encoded_bytes()).unwrap();
+        assert!(!statvfs_read_only(&target).unwrap());
     }
 
     #[test]

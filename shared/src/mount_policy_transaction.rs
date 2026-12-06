@@ -591,14 +591,19 @@ fn remount(boundary: &Boundary, read_only: bool) -> Result<(), String> {
             if result != 0 {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statfs(target.as_ptr(), &mut stats) } != 0 {
-                return Err(format!(
-                    "verify remount flags: {}",
-                    std::io::Error::last_os_error()
-                ));
+            #[cfg(target_os = "android")]
+            {
+                let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statfs(target.as_ptr(), &mut stats) } != 0 {
+                    return Err(format!(
+                        "verify remount flags: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                Ok(stats.f_flags & libc::ST_RDONLY != 0)
             }
-            Ok(stats.f_flags & libc::ST_RDONLY != 0)
+            #[cfg(target_os = "linux")]
+            crate::protected_system_transaction::statvfs_read_only(target)
         }
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         {

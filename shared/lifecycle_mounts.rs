@@ -518,11 +518,15 @@ fn boundary_is_read_only(target: &std::ffi::CStr) -> bool {
     // Host builds (macOS/Windows test runs) have no Android boundary to
     // observe; only a positive RDONLY observation on the device is evidence
     // of a silent remount no-op.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(target_os = "android")]
     {
         let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
         return unsafe { libc::statfs(target.as_ptr(), &mut stats) } == 0
             && (stats.f_flags & libc::ST_RDONLY) != 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        voboost_shared::protected_system_transaction::statvfs_read_only(target).unwrap_or(false)
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
